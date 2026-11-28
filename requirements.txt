@@ -1,0 +1,6 @@
+python-telegram-bot>=21,<23
+httpx
+Pillow
+yt-dlp==2026.11.23
+imageio-ffmpeg
+radiojavanapi

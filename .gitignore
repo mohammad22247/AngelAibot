@@ -1,0 +1,10 @@
+# Secrets and runtime state — never commit these
+env
+.env
+data.db
+debug.log
+.tmp/
+.local/
+__pycache__/
+*.pyc
+.venv/
