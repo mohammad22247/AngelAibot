@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.9.12 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.10.0 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
   10,000 neurons/day), with Pollinations as fallback when the daily
   neuron budget runs out.
+- Text-to-video via Pollinations video API (wan-2.2-fast, 5 s, 720p,
+  vertical): /video <prompt>, 1 free video/day (admins unlimited).
+  Costs Pollen (~0.05 per clip); the bot refuses when the balance is out.
 - Music finder: "آهنگ ..." searches YouTube (yt-dlp, android client),
   shows the top 3 matches to pick from, and sends the song as mp3.
 - AI chat via the user's Codex Relay key (OpenAI-compatible API).
@@ -136,6 +139,16 @@ POLLINATIONS = "https://image.pollinations.ai/prompt"
 # returns 403 "kontext isn't part of the Classic API. Use it with a pollen
 # key". They live on the production gen endpoint instead:
 POLLINATIONS_GEN = "https://gen.pollinations.ai/image"
+# Text-to-video via the same Pollinations key (gen endpoint).
+# Cheapest video model: wan-2.2-fast at 0.01 Pollen/sec, so a 5 s clip
+# costs ~0.05 Pollen. Balance is checked before generating; the bot
+# refuses with video_no_balance instead of spending the daily cap.
+POLLINATIONS_VIDEO = "https://gen.pollinations.ai/video"
+POLLINATIONS_BALANCE = "https://gen.pollinations.ai/account/balance"
+VIDEO_DAILY_LIMIT = int(_os.environ.get("VIDEO_DAILY_LIMIT", "1"))
+VIDEO_MODEL = _os.environ.get("VIDEO_MODEL", "alibaba/wan-2.2-fast").strip()
+VIDEO_DURATION = int(_os.environ.get("VIDEO_DURATION", "5"))
+VIDEO_MIN_BALANCE = 0.05  # Pollen needed for one 5 s wan-2.2-fast clip
 # Cloudflare Workers AI (free tier: 10,000 neurons/day, resets 00:00 UTC).
 # Text-to-image ONLY: flux-1-schnell, ~57-173 images/day at 1024x1024.
 # Photo transform stays on Pollinations Kontext — Cloudflare has no
@@ -239,7 +252,7 @@ STYLE_ORDER = ["anime", "cartoon", "painting", "cyberpunk", "sketch", "popart"]
 # ---------------- i18n ----------------
 TEXTS = {
     "fa": {
-        "welcome": "👋 سلام! من **انجل** هستم، ربات هوش مصنوعی\n\n🎨 **تبدیل عکس** — عکست را بفرست تا به انیمه، کارتونی، نقاشی و... تبدیلش کنم\n🖼️ **ساخت عکس** — یک جمله بنویس تا عکسش را بسازم\n💬 **چت هوشمند** — هر سوالی داری بپرس\n🎙️ **پیام صوتی** — پیام صوتی یا فایل صوتی بفرست تا گوش کنم و جواب بدهم\n🔊 **جواب صوتی** — بنویس «ویس بده» یا پیام صوتی بفرست تا جواب را با صدا بشنوی\n🎭 **پرسوناها** — شخصیت ربات را عوض کن\n🤝 **معرفی دوستان** — با لینک دعوتت اعتبار رایگان بگیر\n\nاز دکمه‌های پایین انتخاب کن 👇\n\nهر روز {limit} تبدیل عکس، {chat_limit} پیام چت و {voice_limit} پیام صوتی و {tts_limit} جواب صوتی رایگان داری ✨",
+        "welcome": "👋 سلام! من **انجل** هستم، ربات هوش مصنوعی\n\n🎨 **تبدیل عکس** — عکست را بفرست تا به انیمه، کارتونی، نقاشی و... تبدیلش کنم\n🖼️ **ساخت عکس** — یک جمله بنویس تا عکسش را بسازم\n🎬 **ساخت ویدیو** — یک جمله بنویس تا ویدیوی کوتاهش را بسازم\n💬 **چت هوشمند** — هر سوالی داری بپرس\n🎙️ **پیام صوتی** — پیام صوتی یا فایل صوتی بفرست تا گوش کنم و جواب بدهم\n🔊 **جواب صوتی** — بنویس «ویس بده» یا پیام صوتی بفرست تا جواب را با صدا بشنوی\n🎭 **پرسوناها** — شخصیت ربات را عوض کن\n🤝 **معرفی دوستان** — با لینک دعوتت اعتبار رایگان بگیر\n\nاز دکمه‌های پایین انتخاب کن 👇\n\nهر روز {limit} تبدیل عکس، {chat_limit} پیام چت و {voice_limit} پیام صوتی و {tts_limit} جواب صوتی و {video_limit} ویدیو رایگان داری ✨",
         "choose_style": "🎨 چه سبکی می‌خوای؟",
         "generating": "⏳ دارم می‌سازمش... چند ثانیه صبر کن",
         "thinking": "💭 دارم فکر می‌کنم...",
@@ -272,7 +285,7 @@ TEXTS = {
         "lang": "🌐 زبان رو انتخاب کن:",
         "lang_set": "✅ زبان فارسی شد",
         "id": "🆔 آیدی عددی تو: `{uid}`",
-        "help": "🎨 راهنما\n\n🎨 تبدیل عکس: عکس بفرست → سبک انتخاب کن → تحویل بگیر\n🖼️ ساخت عکس: حالت ساخت عکس را انتخاب کن و یک جمله بنویس\n💬 چت هوشمند: حالت چت را انتخاب کن و سوالت را بپرس\n🎙️ پیام صوتی: پیام صوتی یا فایل صوتی بفرست تا گوش کنم و با متن و صدا جواب بدهم\n🔊 جواب صوتی: پیام صوتی بفرست یا در پیامت بنویس «ویس بده» تا جواب را با صدا بشنوی\n🎭 /role برای عوض‌کردن شخصیت ربات\n👤 /profile برای دیدن پروفایل و لینک دعوتت\n⭐ /premium برای پلن‌های ساخت عکس بیشتر\n🧹 /reset برای پاک‌کردن حافظه‌ی گفتگو\n🌐 /lang برای تغییر زبان\n🆔 /id برای دیدن آیدی عددی",
+        "help": "🎨 راهنما\n\n🎨 تبدیل عکس: عکس بفرست → سبک انتخاب کن → تحویل بگیر\n🖼️ ساخت عکس: حالت ساخت عکس را انتخاب کن و یک جمله بنویس\n🎬 ساخت ویدیو: /video و یک جمله بنویس تا ویدیوی ۵ ثانیه‌ای بسازم (هر روز ۱ ویدیوی رایگان)\n💬 چت هوشمند: حالت چت را انتخاب کن و سوالت را بپرس\n🎙️ پیام صوتی: پیام صوتی یا فایل صوتی بفرست تا گوش کنم و با متن و صدا جواب بدهم\n🔊 جواب صوتی: پیام صوتی بفرست یا در پیامت بنویس «ویس بده» تا جواب را با صدا بشنوی\n🎭 /role برای عوض‌کردن شخصیت ربات\n👤 /profile برای دیدن پروفایل و لینک دعوتت\n⭐ /premium برای پلن‌های ساخت عکس بیشتر\n🧹 /reset برای پاک‌کردن حافظه‌ی گفتگو\n🌐 /lang برای تغییر زبان\n🆔 /id برای دیدن آیدی عددی",
         "mode_chat": "💬 حالت چت هوشمند فعال شد — سوالت را بپرس",
         "mode_image": "🖼️ حالت ساخت عکس فعال شد — یک جمله بنویس تا عکسش را بسازم",
         "mode_photo": "🎨 حالت تبدیل عکس فعال شد — عکست را بفرست",
@@ -281,6 +294,14 @@ TEXTS = {
         "kb_photo": "🎨 تبدیل عکس",
         "kb_persona": "🎭 پرسوناها",
         "kb_music": "🎵 موزیک‌یاب",
+        "kb_video": "🎬 ساخت ویدیو",
+        "mode_video": "🎬 حالت ساخت ویدیو فعال شد — یک جمله بنویس تا ویدیوی ۵ ثانیه‌ای بسازم",
+        "video_generating": "🎬 دارم ویدیو را می‌سازم... ممکن است ۱ تا ۲ دقیقه طول بکشد ⏳",
+        "video_done": "🎬 اینم ویدیویی که ساختم\n\nساخته شده با @angel1ai_bot ✨",
+        "video_limit": "😢 سهمیه ویدیوی امروزت تموم شد! هر روز {limit} ویدیو می‌تونی بسازی — فردا دوباره بیا ✨",
+        "video_no_key": "😕 ساخت ویدیو هنوز فعال نشده است",
+        "video_no_balance": "😕 موجودی Pollinations برای ساخت ویدیو کافی نیست — باید شارژ شود",
+        "video_hint": "🎬 برای ساخت ویدیو، یک جمله بنویس؛ مثلاً: /video غروب خورشید روی دریا",
         "mode_music": "حالت موزیک‌یاب فعال شد. اسم آهنگ و خواننده را بفرست؛ مثلاً: محسن یگانه بگو دوستم داری",
         "music_hint": "اسم آهنگ را بعد از «آهنگ» بنویس؛ مثلاً: آهنگ محسن یگانه بگو دوستم داری",
         "music_searching": "{q}",
@@ -329,7 +350,7 @@ TEXTS = {
         "clear_history": "🧹 پاک‌کردن حافظه‌ی گفتگو",
     },
     "en": {
-        "welcome": "👋 Hi! I am **Angel**, your AI bot\n\n🎨 **Photo stylizer** — send your photo and I will turn it into anime, cartoon, painting and more\n🖼️ **Image maker** — write a sentence and I will generate its picture\n💬 **Smart chat** — ask me anything\n🎙️ **Voice messages** — send a voice message or an audio file and I will listen and answer\n🔊 **Voice replies** — send a voice message or write “voice” to hear the answer spoken\n🎭 **Personas** — change the bot's personality\n🤝 **Invite friends** — earn free credits with your invite link\n\nPick one from the buttons below 👇\n\nYou get {limit} free photo generations, {chat_limit} free chat messages and {voice_limit} free voice messages and {tts_limit} free voice replies every day ✨",
+        "welcome": "👋 Hi! I am **Angel**, your AI bot\n\n🎨 **Photo stylizer** — send your photo and I will turn it into anime, cartoon, painting and more\n🖼️ **Image maker** — write a sentence and I will generate its picture\n🎬 **Video maker** — write a sentence and I will make a short video of it\n💬 **Smart chat** — ask me anything\n🎙️ **Voice messages** — send a voice message or an audio file and I will listen and answer\n🔊 **Voice replies** — send a voice message or write “voice” to hear the answer spoken\n🎭 **Personas** — change the bot's personality\n🤝 **Invite friends** — earn free credits with your invite link\n\nPick one from the buttons below 👇\n\nYou get {limit} free photo generations, {chat_limit} free chat messages and {voice_limit} free voice messages and {tts_limit} free voice replies and {video_limit} free video every day ✨",
         "choose_style": "🎨 Which style do you want?",
         "generating": "⏳ Making it... wait a few seconds",
         "thinking": "💭 Thinking...",
@@ -362,7 +383,7 @@ TEXTS = {
         "lang": "🌐 Choose your language:",
         "lang_set": "✅ Language set to English",
         "id": "🆔 Your numeric ID: `{uid}`",
-        "help": "🎨 Help\n\n🎨 Photo stylizer: send a photo → pick a style → get it back\n🖼️ Image maker: pick image mode and write a sentence\n💬 Smart chat: pick chat mode and ask your question\n🎙️ Voice message: send a voice message or an audio file and I will listen and answer in text and voice\n🔊 Voice replies: send a voice message, or write “voice” in your message, to hear the answer spoken in Persian\n🎭 /role to change the bot's persona\n👤 /profile to see your profile and invite link\n⭐ /premium for more image-generation plans\n🧹 /reset to clear the chat history\n🌐 /lang to change language\n🆔 /id to see your numeric ID",
+        "help": "🎨 Help\n\n🎨 Photo stylizer: send a photo → pick a style → get it back\n🖼️ Image maker: pick image mode and write a sentence\n🎬 Video maker: /video and a sentence to make a 5-second video (1 free video a day)\n💬 Smart chat: pick chat mode and ask your question\n🎙️ Voice message: send a voice message or an audio file and I will listen and answer in text and voice\n🔊 Voice replies: send a voice message, or write “voice” in your message, to hear the answer spoken in Persian\n🎭 /role to change the bot's persona\n👤 /profile to see your profile and invite link\n⭐ /premium for more image-generation plans\n🧹 /reset to clear the chat history\n🌐 /lang to change language\n🆔 /id to see your numeric ID",
         "mode_chat": "💬 Smart chat mode is on — ask your question",
         "mode_image": "🖼️ Image maker mode is on — write a sentence and I will generate its picture",
         "mode_photo": "🎨 Photo stylizer mode is on — send your photo",
@@ -371,6 +392,14 @@ TEXTS = {
         "kb_photo": "🎨 Stylize photo",
         "kb_persona": "🎭 Personas",
         "kb_music": "🎵 Music finder",
+        "kb_video": "🎬 Make video",
+        "mode_video": "🎬 Video maker mode is on — write a sentence and I will make a 5-second video of it",
+        "video_generating": "🎬 Making your video... it can take 1–2 minutes ⏳",
+        "video_done": "🎬 Here is the video I made\n\nMade with @angel1ai_bot ✨",
+        "video_limit": "😢 You used up today's video! You get {limit} free video every day — come back tomorrow ✨",
+        "video_no_key": "😕 Video making is not enabled yet",
+        "video_no_balance": "😕 The Pollinations balance is too low to make a video — it needs a top-up",
+        "video_hint": "🎬 To make a video, write a sentence, e.g.: /video sunset over the sea",
         "mode_music": "Music finder mode on. Send the song and singer name, e.g.: Mohsen Yeganeh Dooset Daram",
         "music_hint": "Write the song name after 'music', e.g.: music Mohsen Yeganeh Dooset Daram",
         "music_searching": "{q}",
@@ -434,6 +463,7 @@ def db():
         _db.execute("CREATE TABLE IF NOT EXISTS voice_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS tts_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS music_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
+        _db.execute("CREATE TABLE IF NOT EXISTS video_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT, ts INTEGER)")
         _db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         _db.execute("CREATE TABLE IF NOT EXISTS credits (user_id INTEGER PRIMARY KEY, balance INTEGER DEFAULT 0)")
@@ -546,6 +576,25 @@ def bump_tts_count(uid):
     d = date.today().isoformat()
     db().execute(
         "INSERT INTO tts_daily (user_id, date, count) VALUES (?, ?, 1) "
+        "ON CONFLICT(user_id, date) DO UPDATE SET count = count + 1",
+        (uid, d),
+    )
+    db().commit()
+
+
+def video_limit():
+    return int(get_setting("video_limit", VIDEO_DAILY_LIMIT))
+
+
+def video_today_count(uid):
+    row = db().execute("SELECT count FROM video_daily WHERE user_id=? AND date=?", (uid, date.today().isoformat())).fetchone()
+    return row[0] if row else 0
+
+
+def bump_video_count(uid):
+    d = date.today().isoformat()
+    db().execute(
+        "INSERT INTO video_daily (user_id, date, count) VALUES (?, ?, 1) "
         "ON CONFLICT(user_id, date) DO UPDATE SET count = count + 1",
         (uid, d),
     )
@@ -768,6 +817,7 @@ def main_keyboard(uid):
         [KeyboardButton(tx["kb_photo"]), KeyboardButton(tx["kb_persona"])],
         [KeyboardButton(tx["kb_profile"]), KeyboardButton(tx["kb_premium"])],
         [KeyboardButton(tx["kb_music"]), KeyboardButton(tx["kb_lang"])],
+        [KeyboardButton(tx["kb_video"])],
     ]
     if is_admin(uid):
         rows.append([KeyboardButton(tx["kb_admin"])])
@@ -1193,7 +1243,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await gate(update, context):
         return
     welcome = t(uid, "welcome", limit=photo_limit(), chat_limit=chat_limit(),
-                voice_limit=voice_limit(), tts_limit=tts_limit())
+                voice_limit=voice_limit(), tts_limit=tts_limit(),
+                video_limit=video_limit())
     if ref_bonus:
         welcome += t(uid, "ref_welcome")
     await update.message.reply_text(
@@ -1403,6 +1454,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_mode(uid, "music")
         await update.message.reply_text(t(uid, "mode_music"))
         return
+    if text in (tx["kb_video"], tx_other["kb_video"]):
+        set_mode(uid, "video")
+        await update.message.reply_text(t(uid, "mode_video"))
+        return
     if text in (tx["kb_persona"], tx_other["kb_persona"]):
         await update.message.reply_text(t(uid, "persona_title"), reply_markup=persona_kb(uid))
         return
@@ -1440,6 +1495,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if mode == "image":
         await do_text_to_image(update, context, uid, text)
+        return
+    if mode == "video":
+        await do_video(update, context, uid, text)
         return
     # chat mode (default)
     await do_chat(update, context, uid, text)
@@ -2003,6 +2061,126 @@ async def do_music_search(update, context, uid, query):
                                   callback_data=f"music:{r['id']}")] for r in results]
     rows.append([InlineKeyboardButton("✖️", callback_data="music:close")])
     await status.edit_text(t(uid, "music_pick"), reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def pollinations_balance(client: httpx.AsyncClient):
+    """Pollen balance of the Pollinations key, or None when it cannot be
+    read (unknown shape, network error). Never blocks video on a guess:
+    the caller only refuses when a balance is read AND is too low."""
+    if not POLLINATIONS_API_KEY:
+        return None
+    try:
+        r = await client.get(POLLINATIONS_BALANCE,
+                             headers={"Authorization": f"Bearer {POLLINATIONS_API_KEY}"},
+                             timeout=30)
+        dbg(f"pollinations balance HTTP {r.status_code} body={r.text[:200]}")
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            data = data["data"]
+        if isinstance(data, dict):
+            for key in ("balance", "pollen", "available", "amount", "total"):
+                v = data.get(key)
+                if isinstance(v, (int, float)):
+                    return float(v)
+        if isinstance(data, (int, float)):
+            return float(data)
+    except Exception as e:
+        dbg(f"pollinations balance check failed: {type(e).__name__}: {e}")
+    return None
+
+
+async def pollinations_video(prompt: str, client: httpx.AsyncClient) -> bytes:
+    """Text-to-video via Pollinations gen endpoint. Returns MP4 bytes.
+    Raises RuntimeError("busy") when Pollen runs out (402/429) and
+    RuntimeError("no_key") on 401/403 (key rejected for this model)."""
+    url = POLLINATIONS_VIDEO + "/" + urllib.parse.quote(prompt)
+    params = {
+        "model": VIDEO_MODEL,
+        "duration": VIDEO_DURATION,
+        "aspectRatio": "9:16",
+        "resolution": "720p",
+        "quality": "medium",
+        "audio": "false",
+        "seed": str(random.randint(1, 999999)),
+    }
+    headers = {}
+    if POLLINATIONS_API_KEY:
+        headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
+    r = await client.get(url, params=params, headers=headers, timeout=300)
+    dbg(f"pollinations video [{VIDEO_MODEL}] HTTP {r.status_code} bytes={len(r.content)} ct={r.headers.get('content-type')}")
+    if r.status_code != 200:
+        try:
+            dbg(f"pollinations video error body: {r.text[:300]}")
+        except Exception:
+            pass
+    if r.status_code in (402, 429):
+        raise RuntimeError("busy")
+    if r.status_code in (401, 403):
+        raise RuntimeError("no_key")
+    r.raise_for_status()
+    if "video" not in r.headers.get("content-type", ""):
+        raise RuntimeError("bad response from video API")
+    return r.content
+
+
+async def do_video(update, context, uid, prompt):
+    if not POLLINATIONS_API_KEY:
+        await update.message.reply_text(t(uid, "video_no_key"))
+        return
+    if not is_admin(uid) and video_today_count(uid) >= video_limit():
+        await update.message.reply_text(t(uid, "video_limit", limit=video_limit()))
+        return
+    status = await update.message.reply_text(t(uid, "video_generating"))
+    try:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            balance = await pollinations_balance(client)
+            if balance is not None and balance < VIDEO_MIN_BALANCE:
+                dbg(f"video refused: pollen balance {balance} < {VIDEO_MIN_BALANCE}")
+                await status.delete()
+                await update.message.reply_text(t(uid, "video_no_balance"))
+                return
+            video = await pollinations_video(prompt, client)
+            dbg(f"video uid={uid} generated {len(video)} bytes")
+        if len(video) > 45 * 1024 * 1024:  # cloud Bot API cap is ~49 MB
+            raise RuntimeError("video too big")
+        bump_video_count(uid)  # spent only on success, unlike photos
+        buf = io.BytesIO(video)
+        buf.name = "video.mp4"
+        await status.delete()
+        await update.message.reply_video(buf, caption=t(uid, "video_done"),
+                                         supports_streaming=True)
+    except RuntimeError as e:
+        dbg(f"video RuntimeError: {e}")
+        await status.delete()
+        if str(e) == "busy":
+            msg = t(uid, "busy")
+        elif str(e) == "no_key":
+            msg = t(uid, "video_no_key")
+        else:
+            msg = t(uid, "error")
+        await update.message.reply_text(msg)
+    except Exception as e:
+        dbg(f"video FAILED {type(e).__name__}: {e}\n{traceback.format_exc()}")
+        log.exception("video failed")
+        await status.delete()
+        await update.message.reply_text(t(uid, "error"))
+
+
+async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    ensure_user(uid)
+    if not is_private(update):
+        await update.message.reply_text(t(uid, "need_dm"))
+        return
+    if not await gate(update, context):
+        return
+    prompt = " ".join(context.args or []).strip()
+    if not prompt:
+        await update.message.reply_text(t(uid, "video_hint"))
+        return
+    await do_video(update, context, uid, prompt)
 
 
 async def do_text_to_image(update, context, uid, prompt):
@@ -2730,6 +2908,7 @@ def main():
     app.add_handler(CommandHandler("role", cmd_role))
     app.add_handler(CommandHandler("profile", cmd_profile))
     app.add_handler(CommandHandler("premium", cmd_premium))
+    app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("stats", cmd_stats))
@@ -2744,7 +2923,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.9.12 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
+    log.info("Angel AI bot v3.10.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
