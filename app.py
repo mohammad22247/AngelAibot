@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.11.0 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.12.0 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -13,7 +13,13 @@ Angel AI bot v3.11.0 — a complete Grok-style AI bot for Telegram.
   to a FREE animated clip: it generates a still image and Ken Burns
   it into a 5 s vertical video with ffmpeg — no Pollen needed.
 - Name GIFs: /gif <name> or «انجل گیف اسم X» makes a 2 s animated
-  GIF of the name (Vazirmatn font, proper Persian shaping), 5/day.
+  GIF of the name, 5/day. When a Gemini API key is set, the name art
+  is drawn by Nano Banana 2.1 (golden 3D calligraphy) and then
+  animated; otherwise a local PIL gradient is used. Gemini art is
+  also the first choice for the video fallback's base image.
+  NOTE: Google's pricing page lists no free tier for Nano Banana 2.1,
+  so the key may fail with a billing error — every Gemini call is
+  best-effort and the bot silently falls back.
 - Music finder: "آهنگ ..." searches YouTube (yt-dlp, android client),
   shows the top 3 matches to pick from, and sends the song as mp3.
 - AI chat via the user's Codex Relay key (OpenAI-compatible API).
@@ -68,6 +74,7 @@ except FileNotFoundError:
     pass
 
 import asyncio
+import base64
 import hashlib
 import io
 import logging
@@ -156,6 +163,14 @@ VIDEO_DAILY_LIMIT = int(_os.environ.get("VIDEO_DAILY_LIMIT", "1"))
 VIDEO_MODEL = _os.environ.get("VIDEO_MODEL", "alibaba/wan-2.2-fast").strip()
 VIDEO_DURATION = int(_os.environ.get("VIDEO_DURATION", "5"))
 VIDEO_MIN_BALANCE = 0.05  # Pollen needed for one 5 s wan-2.2-fast clip
+# Gemini API (Google AI Studio key, set by Mohammad in the env file):
+# Nano Banana 2.1 image generation for name GIF art and the video
+# fallback's base image. Best-effort only — Google's pricing page
+# lists no free tier for it, so calls may fail with a billing error;
+# every use falls back to the free routes below.
+GEMINI_API_KEY = _os.environ.get("GEMINI_API_KEY", "")
+GEMINI_IMAGE_MODEL = "gemini-nano-banana-2.1"
+GEMINI_IMAGE_MODEL_FALLBACK = "gemini-2.5-flash-image"  # deprecated, may still answer
 # Name GIFs: rendered locally with PIL (no API cost, no Pollen).
 GIF_DAILY_LIMIT = int(_os.environ.get("GIF_DAILY_LIMIT", "5"))
 GIF_FONT_URL = "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf"
@@ -2213,21 +2228,68 @@ def _ken_burns_mp4(img_bytes: bytes, duration=5) -> bytes:
 
 
 async def animated_image_video(prompt: str) -> bytes:
-    """Free video fallback: generate a still image (Cloudflare first,
-    Pollinations as backup), then Ken Burns it into a 5 s vertical mp4.
-    No Pollen is spent."""
+    """Free video fallback: generate a still image (Gemini Nano Banana
+    first, then Cloudflare, then Pollinations), then Ken Burns it into
+    a 5 s vertical mp4. No Pollen is spent."""
     rich_prompt = await expand_image_prompt(prompt)
+    raw = None
     async with httpx.AsyncClient(trust_env=False) as client:
-        if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
+        if GEMINI_API_KEY:
             try:
-                raw = await cloudflare_generate(rich_prompt, client)
+                raw = await gemini_generate_image(rich_prompt, client, aspect="9:16")
+                dbg(f"video fallback gemini returned {len(raw)} bytes")
             except Exception as e:
-                dbg(f"video fallback cloudflare failed ({type(e).__name__}: {e}); trying pollinations")
+                dbg(f"video fallback gemini failed ({type(e).__name__}: {e}); trying cloudflare")
+        if raw is None:
+            if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
+                try:
+                    raw = await cloudflare_generate(rich_prompt, client)
+                except Exception as e:
+                    dbg(f"video fallback cloudflare failed ({type(e).__name__}: {e}); trying pollinations")
+                    raw = await pollinations_retry(rich_prompt, None, client)
+            else:
                 raw = await pollinations_retry(rich_prompt, None, client)
-        else:
-            raw = await pollinations_retry(rich_prompt, None, client)
     img = crop_watermark(raw)
     return await asyncio.to_thread(_ken_burns_mp4, img)
+
+
+async def gemini_generate_image(prompt: str, client: httpx.AsyncClient, aspect="1:1") -> bytes:
+    """Nano Banana image via the Gemini API (generateContent). Returns raw
+    image bytes. Raises RuntimeError on any failure (no key, billing not
+    enabled, model 404, no image in the response). Callers must fall back."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("no gemini key")
+    last_err = "unknown"
+    for model in (GEMINI_IMAGE_MODEL, GEMINI_IMAGE_MODEL_FALLBACK):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        body = {"contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"],
+                                     "imageConfig": {"aspectRatio": aspect, "imageSize": "1K"}}}
+        try:
+            r = await client.post(url, json=body,
+                                  headers={"x-goog-api-key": GEMINI_API_KEY,
+                                           "Content-Type": "application/json"},
+                                  timeout=180)
+        except Exception as e:
+            raise RuntimeError(f"gemini request failed: {e}")
+        dbg(f"gemini image [{model}] HTTP {r.status_code} bytes={len(r.content)}")
+        if r.status_code == 404 and model == GEMINI_IMAGE_MODEL:
+            last_err = "404 model"
+            continue
+        if r.status_code != 200:
+            dbg(f"gemini image error body: {r.text[:300]}")
+            raise RuntimeError(f"gemini HTTP {r.status_code}: {r.text[:200]}")
+        try:
+            data = r.json()
+        except Exception:
+            raise RuntimeError("gemini bad json")
+        for cand in data.get("candidates", []):
+            for part in cand.get("content", {}).get("parts", []):
+                inline = part.get("inlineData") or {}
+                if inline.get("data"):
+                    return base64.b64decode(inline["data"])
+        raise RuntimeError("gemini returned no image")
+    raise RuntimeError(f"gemini failed: {last_err}")
 
 
 async def pollinations_video(prompt: str, client: httpx.AsyncClient) -> bytes:
@@ -2461,6 +2523,41 @@ def _make_name_gif(name, size=480, frames=20, fps=10):
     return buf.getvalue()
 
 
+def _animate_image_gif(img_bytes, size=480, frames=20, fps=10):
+    """Blocking: animate a square AI image into a GIF — slow zoom-in,
+    moving shine band and drifting dots (no text overlay; the image
+    already carries the name)."""
+    from PIL import Image, ImageDraw
+    img0 = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    w, h = img0.size
+    side = min(w, h)
+    img0 = img0.crop(((w - side) // 2, (h - side) // 2,
+                      (w + side) // 2, (h + side) // 2)).resize((size, size), Image.LANCZOS)
+    rng = random.Random(int(hashlib.md5(img_bytes[:64]).hexdigest()[:8], 16))
+    dots = [(rng.uniform(0, size), rng.uniform(0, size),
+             rng.uniform(0.4, 1.4), rng.uniform(2, 5)) for _ in range(12)]
+    out = []
+    for f in range(frames):
+        zoom = 1.0 + 0.08 * f / frames
+        zw, zh = int(size / zoom), int(size / zoom)
+        x0, y0 = (size - zw) // 2, (size - zh) // 2
+        frame = img0.crop((x0, y0, x0 + zw, y0 + zh)).resize((size, size), Image.LANCZOS).convert("RGBA")
+        ov = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        for (x, y, sp, r) in dots:
+            yy = (y - f * sp * 3) % size
+            od.ellipse([x - r, yy - r, x + r, yy + r], fill=(255, 255, 255, 70))
+        bx = -140 + f * (size + 280) / frames
+        od.polygon([(bx, 0), (bx + 40, 0), (bx - 30, size), (bx - 70, size)],
+                   fill=(255, 255, 255, 55))
+        frame = Image.alpha_composite(frame, ov)
+        out.append(frame.convert("P", palette=Image.ADAPTIVE, colors=256))
+    buf = io.BytesIO()
+    out[0].save(buf, format="GIF", save_all=True, append_images=out[1:],
+                duration=int(1000 / fps), loop=0, optimize=True)
+    return buf.getvalue()
+
+
 async def do_gif(update, context, uid, name):
     name = " ".join((name or "").split())[:40]
     if not name:
@@ -2471,7 +2568,23 @@ async def do_gif(update, context, uid, name):
         return
     status = await update.message.reply_text(t(uid, "gif_generating"))
     try:
-        data = await asyncio.to_thread(_make_name_gif, name)
+        data = None
+        if GEMINI_API_KEY:
+            # Beautiful name art first; falls back to the local gradient.
+            safe_name = name.replace("'", "").replace('"', "")
+            art_prompt = (f"Stunning name art: the name '{safe_name}' written in elegant glowing "
+                          "Persian calligraphy, large golden 3D letters with neon glow, centered on a "
+                          "dark purple and blue gradient background with soft sparkles and bokeh lights, "
+                          "luxurious, no other text, no watermark")
+            try:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    art = await gemini_generate_image(art_prompt, client, aspect="1:1")
+                data = await asyncio.to_thread(_animate_image_gif, art)
+                dbg(f"gif uid={uid} gemini art {len(data)} bytes")
+            except Exception as e:
+                dbg(f"gif gemini art failed ({type(e).__name__}: {e}); falling back to gradient")
+        if data is None:
+            data = await asyncio.to_thread(_make_name_gif, name)
         bump_gif_count(uid)
         buf = io.BytesIO(data)
         buf.name = "name.gif"
@@ -3237,9 +3350,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.11.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
+    log.info("Angel AI bot v3.12.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
-             bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY))
+             bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
+    dbg(f"bot v3.12.0 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
