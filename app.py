@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.10.1 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.10.2 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -302,6 +302,7 @@ TEXTS = {
         "video_limit": "😢 سهمیه ویدیوی امروزت تموم شد! هر روز {limit} ویدیو می‌تونی بسازی — فردا دوباره بیا ✨",
         "video_no_key": "😕 ساخت ویدیو هنوز فعال نشده است",
         "video_no_balance": "😕 موجودی Pollinations برای ساخت ویدیو کافی نیست — باید شارژ شود",
+        "video_quest_only": "😕 کلید Pollinations ربات فقط اعتبار ماموریت (Quest) خرج می‌کند، ولی ساخت ویدیو به اعتبار پولی (Pollen) نیاز دارد — در enter.pollinations.ai برای همین کلید گزینه‌ی «Allow paid balance» را فعال کن",
         "video_hint": "🎬 برای ساخت ویدیو، یک جمله بنویس؛ مثلاً: /video غروب خورشید روی دریا",
         "mode_music": "حالت موزیک‌یاب فعال شد. اسم آهنگ و خواننده را بفرست؛ مثلاً: محسن یگانه بگو دوستم داری",
         "music_hint": "اسم آهنگ را بعد از «آهنگ» بنویس؛ مثلاً: آهنگ محسن یگانه بگو دوستم داری",
@@ -400,6 +401,7 @@ TEXTS = {
         "video_limit": "😢 You used up today's video! You get {limit} free video every day — come back tomorrow ✨",
         "video_no_key": "😕 Video making is not enabled yet",
         "video_no_balance": "😕 The Pollinations balance is too low to make a video — it needs a top-up",
+        "video_quest_only": "😕 The bot's Pollinations key only spends Quest balance, but video needs paid Pollen — enable «Allow paid balance» for this key at enter.pollinations.ai",
         "video_hint": "🎬 To make a video, write a sentence, e.g.: /video sunset over the sea",
         "mode_music": "Music finder mode on. Send the song and singer name, e.g.: Mohsen Yeganeh Dooset Daram",
         "music_hint": "Write the song name after 'music', e.g.: music Mohsen Yeganeh Dooset Daram",
@@ -2126,7 +2128,9 @@ async def pollinations_balance(client: httpx.AsyncClient):
 
 async def pollinations_video(prompt: str, client: httpx.AsyncClient) -> bytes:
     """Text-to-video via Pollinations gen endpoint. Returns MP4 bytes.
-    Raises RuntimeError("busy") when Pollen runs out (402/429) and
+    Raises RuntimeError("busy") on 429 (rate limit), "no_balance" on a
+    plain 402 (paid Pollen ran out), "quest_only" when the key may only
+    spend Quest balance (all video models are paid_only), and
     RuntimeError("no_key") on 401/403 (key rejected for this model)."""
     url = POLLINATIONS_VIDEO + "/" + urllib.parse.quote(prompt)
     params = {
@@ -2148,7 +2152,12 @@ async def pollinations_video(prompt: str, client: httpx.AsyncClient) -> bytes:
             dbg(f"pollinations video error body: {r.text[:300]}")
         except Exception:
             pass
-    if r.status_code in (402, 429):
+    if r.status_code == 402:
+        body = r.text or ""
+        if "QUEST_POLLEN_ONLY" in body:
+            raise RuntimeError("quest_only")
+        raise RuntimeError("no_balance")
+    if r.status_code == 429:
         raise RuntimeError("busy")
     if r.status_code in (401, 403):
         raise RuntimeError("no_key")
@@ -2191,6 +2200,10 @@ async def do_video(update, context, uid, prompt):
             msg = t(uid, "busy")
         elif str(e) == "no_key":
             msg = t(uid, "video_no_key")
+        elif str(e) == "quest_only":
+            msg = t(uid, "video_quest_only")
+        elif str(e) == "no_balance":
+            msg = t(uid, "video_no_balance")
         else:
             msg = t(uid, "error")
         await update.message.reply_text(msg)
@@ -2956,7 +2969,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.10.1 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
+    log.info("Angel AI bot v3.10.2 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
