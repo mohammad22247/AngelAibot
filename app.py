@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.13.0 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.14.0 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
-  10,000 neurons/day), with Pollinations as fallback when the daily
-  neuron budget runs out.
+  10,000 neurons/day), with imagefree.net (Z-Image-Turbo, free, no key)
+  as the second fallback when the daily neuron budget runs out, and
+  Pollinations last. imagefree is an UNDOCUMENTED browser-tool endpoint:
+  it works from the server today (verified 2026-12-01, ~10 s, 1024px,
+  good photorealistic quality), but it can break or start requiring a
+  Turnstile captcha at any time — the bot falls through to Pollinations
+  on any imagefree failure, and only ONE imagefree task runs per IP.
 - Text-to-video via Pollinations video API (wan-2.2-fast, 5 s, 720p,
   vertical): /video <prompt>, 1 free video/day (admins unlimited).
   Also in groups: «انجل ویدئو ...» makes a video. Costs Pollen
@@ -977,6 +982,64 @@ async def cloudflare_generate(prompt: str, client: httpx.AsyncClient) -> bytes:
     if "image" not in r.headers.get("content-type", ""):
         raise RuntimeError("bad response from image API")
     return r.content
+
+
+async def imagefree_generate(prompt: str, client: httpx.AsyncClient, aspect: str = "1:1") -> bytes:
+    """Text-to-image via imagefree.net (Z-Image-Turbo, free, no key).
+    UNDOCUMENTED internal endpoint of a browser tool — it can break or
+    start requiring a Turnstile captcha at any time. Used ONLY as a
+    fallback when Cloudflare's daily neuron budget is out; the caller
+    falls through to Pollinations on any failure. The service allows
+    ONE active task per IP, so a concurrent generation raises "busy"
+    (FREE_TASK_IP_ACTIVE) and the caller uses Pollinations instead.
+    Returns raw PNG bytes."""
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": "https://imagefree.net",
+        "Referer": "https://imagefree.net/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    }
+    r = await client.post("https://imagefree.net/api/generate",
+                          json={"prompt": prompt, "aspect_ratio": aspect},
+                          headers=headers, timeout=60)
+    dbg(f"imagefree POST HTTP {r.status_code} body={r.text[:200]}")
+    if r.status_code != 200:
+        raise RuntimeError("busy")
+    try:
+        data = r.json()
+    except Exception:
+        raise RuntimeError("bad response from image API")
+    if data.get("error"):
+        code = str(data.get("errorCode") or "")
+        dbg(f"imagefree error: {data.get('error')} code={code}")
+        raise RuntimeError("busy")
+    task_id = data.get("taskId")
+    if not task_id:
+        raise RuntimeError("bad response from image API")
+    # poll until done (generation takes ~10 s; cap at ~90 s)
+    for _ in range(18):
+        await asyncio.sleep(5)
+        s = await client.get(f"https://imagefree.net/api/generate/status?taskId={task_id}",
+                             headers={"Referer": "https://imagefree.net/"}, timeout=30)
+        if s.status_code != 200:
+            continue
+        try:
+            st = s.json()
+        except Exception:
+            continue
+        status = st.get("status")
+        dbg(f"imagefree status {task_id[:8]}: {status} progress={st.get('progress')}")
+        if status == "completed" and st.get("image"):
+            img_url = st["image"]
+            im = await client.get(img_url, timeout=120)
+            im.raise_for_status()
+            ct = im.headers.get("content-type", "")
+            if "image" not in ct and not im.content[:8].startswith(b"\x89PNG"):
+                raise RuntimeError("bad response from image API")
+            return im.content
+        if status == "failed":
+            raise RuntimeError("imagefree generation failed")
+    raise RuntimeError("imagefree timed out")
 
 
 async def pollinations(prompt: str, image_url: str | None, client: httpx.AsyncClient,
@@ -2227,7 +2290,7 @@ def _ken_burns_mp4(img_bytes: bytes, duration=5) -> bytes:
 
 async def animated_image_video(prompt: str) -> bytes:
     """Free video fallback: generate a still image (Gemini Nano Banana
-    first, then Cloudflare, then Pollinations), then Ken Burns it into
+    first, then Cloudflare, then imagefree, then Pollinations), then Ken Burns it into
     a 5 s vertical mp4. No Pollen is spent."""
     rich_prompt = await expand_image_prompt(prompt)
     raw = None
@@ -2243,10 +2306,20 @@ async def animated_image_video(prompt: str) -> bytes:
                 try:
                     raw = await cloudflare_generate(rich_prompt, client)
                 except Exception as e:
-                    dbg(f"video fallback cloudflare failed ({type(e).__name__}: {e}); trying pollinations")
-                    raw = await pollinations_retry(rich_prompt, None, client)
+                    dbg(f"video fallback cloudflare failed ({type(e).__name__}: {e}); trying imagefree")
+                    try:
+                        raw = await imagefree_generate(rich_prompt, client, aspect="9:16")
+                        dbg(f"video fallback imagefree returned {len(raw)} bytes")
+                    except Exception as e2:
+                        dbg(f"video fallback imagefree failed ({type(e2).__name__}: {e2}); trying pollinations")
+                        raw = await pollinations_retry(rich_prompt, None, client)
             else:
-                raw = await pollinations_retry(rich_prompt, None, client)
+                try:
+                    raw = await imagefree_generate(rich_prompt, client, aspect="9:16")
+                    dbg(f"video fallback imagefree returned {len(raw)} bytes")
+                except Exception as e:
+                    dbg(f"video fallback imagefree failed ({type(e).__name__}: {e}); trying pollinations")
+                    raw = await pollinations_retry(rich_prompt, None, client)
     img = crop_watermark(raw)
     return await asyncio.to_thread(_ken_burns_mp4, img)
 
@@ -2566,7 +2639,7 @@ def _animate_image_gif(img_bytes, size=480, frames=20, fps=10):
 
 async def _gif_background(name, client) -> bytes:
     """Free AI background for a name GIF (Cloudflare flux first,
-    Pollinations backup). Raises on failure — caller falls back."""
+    imagefree backup, Pollinations last). Raises on failure — caller falls back."""
     seed = int(hashlib.md5(name.encode("utf-8")).hexdigest()[:8], 16)
     prompt = GIF_BG_PROMPTS[seed % len(GIF_BG_PROMPTS)]
     if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
@@ -2575,7 +2648,13 @@ async def _gif_background(name, client) -> bytes:
             dbg(f"gif bg cloudflare returned {len(raw)} bytes")
             return crop_watermark(raw)
         except Exception as e:
-            dbg(f"gif bg cloudflare failed ({type(e).__name__}: {e}); trying pollinations")
+            dbg(f"gif bg cloudflare failed ({type(e).__name__}: {e}); trying imagefree")
+    try:
+        raw = await imagefree_generate(prompt, client)
+        dbg(f"gif bg imagefree returned {len(raw)} bytes")
+        return crop_watermark(raw)
+    except Exception as e:
+        dbg(f"gif bg imagefree failed ({type(e).__name__}: {e}); trying pollinations")
     raw = await pollinations_retry(prompt, None, client)
     dbg(f"gif bg pollinations returned {len(raw)} bytes")
     return crop_watermark(raw)
@@ -2719,12 +2798,22 @@ async def do_text_to_image(update, context, uid, prompt):
                     raw = await cloudflare_generate(rich_prompt, client)
                     dbg(f"text2image uid={uid} cloudflare returned {len(raw)} bytes")
                 except Exception as e:
-                    dbg(f"text2image cloudflare failed ({type(e).__name__}: {e}); falling back to pollinations")
+                    dbg(f"text2image cloudflare failed ({type(e).__name__}: {e}); trying imagefree")
+                    try:
+                        raw = await imagefree_generate(rich_prompt, client)
+                        dbg(f"text2image uid={uid} imagefree returned {len(raw)} bytes")
+                    except Exception as e2:
+                        dbg(f"text2image imagefree failed ({type(e2).__name__}: {e2}); falling back to pollinations")
+                        raw = await pollinations_retry(rich_prompt, None, client)
+                        dbg(f"text2image uid={uid} pollinations returned {len(raw)} bytes")
+            else:
+                try:
+                    raw = await imagefree_generate(rich_prompt, client)
+                    dbg(f"text2image uid={uid} imagefree returned {len(raw)} bytes")
+                except Exception as e:
+                    dbg(f"text2image imagefree failed ({type(e).__name__}: {e}); falling back to pollinations")
                     raw = await pollinations_retry(rich_prompt, None, client)
                     dbg(f"text2image uid={uid} pollinations returned {len(raw)} bytes")
-            else:
-                raw = await pollinations_retry(rich_prompt, None, client)
-                dbg(f"text2image uid={uid} pollinations returned {len(raw)} bytes")
         img = crop_watermark(raw)
         await status.delete()
         await update.message.reply_photo(io.BytesIO(img), caption=t(uid, "done_text"))
@@ -3444,10 +3533,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.13.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.14.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.13.0 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.14.0 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
