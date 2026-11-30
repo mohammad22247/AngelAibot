@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.12.0 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.13.0 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -13,13 +13,11 @@ Angel AI bot v3.12.0 — a complete Grok-style AI bot for Telegram.
   to a FREE animated clip: it generates a still image and Ken Burns
   it into a 5 s vertical video with ffmpeg — no Pollen needed.
 - Name GIFs: /gif <name> or «انجل گیف اسم X» makes a 2 s animated
-  GIF of the name, 5/day. When a Gemini API key is set, the name art
-  is drawn by Nano Banana 2.1 (golden 3D calligraphy) and then
-  animated; otherwise a local PIL gradient is used. Gemini art is
-  also the first choice for the video fallback's base image.
-  NOTE: Google's pricing page lists no free tier for Nano Banana 2.1,
-  so the key may fail with a billing error — every Gemini call is
-  best-effort and the bot silently falls back.
+  GIF of the name, 5/day. The art is tried in order: (1) Gemini
+  Nano Banana 2.1 full name art (needs billing — the free key got
+  HTTP 429 quota-exceeded on 2026-11-30); (2) a FREE AI background
+  (Cloudflare flux, Pollinations backup) with the name drawn crisply
+  on top in PIL (Vazirmatn + glow); (3) a local PIL gradient.
 - Music finder: "آهنگ ..." searches YouTube (yt-dlp, android client),
   shows the top 3 matches to pick from, and sends the song as mp3.
 - AI chat via the user's Codex Relay key (OpenAI-compatible API).
@@ -2412,6 +2410,14 @@ GIF_WORDS = ("گیف", "gif")
 GIF_DROP_TOKENS = {"اسم", "بساز", "بفرست", "درست", "کن", "بده", "گیف", "gif", "انجل", "@angel1ai_bot"}
 GIF_PALETTES = [((124, 58, 237), (219, 39, 119)), ((8, 145, 178), (34, 197, 94)),
                 ((234, 88, 12), (250, 204, 21)), ((37, 99, 235), (6, 182, 212))]
+# AI backgrounds for name GIFs (free: Cloudflare flux, Pollinations backup).
+# No text in the image — the name is drawn crisply on top in PIL.
+GIF_BG_PROMPTS = [
+    "Beautiful abstract wallpaper background, deep purple and magenta gradient with soft glowing bokeh lights and golden sparkles, dreamy, smooth, no text, no letters, no people",
+    "Beautiful abstract wallpaper background, deep blue and cyan gradient with soft glowing bokeh lights and white sparkles, dreamy, smooth, no text, no letters, no people",
+    "Beautiful abstract wallpaper background, dark teal and emerald gradient with soft glowing bokeh lights and golden sparkles, dreamy, smooth, no text, no letters, no people",
+    "Beautiful abstract wallpaper background, deep indigo and violet gradient with soft glowing bokeh lights and pink sparkles, dreamy, smooth, no text, no letters, no people",
+]
 
 
 def parse_gif_request(text):
@@ -2558,6 +2564,85 @@ def _animate_image_gif(img_bytes, size=480, frames=20, fps=10):
     return buf.getvalue()
 
 
+async def _gif_background(name, client) -> bytes:
+    """Free AI background for a name GIF (Cloudflare flux first,
+    Pollinations backup). Raises on failure — caller falls back."""
+    seed = int(hashlib.md5(name.encode("utf-8")).hexdigest()[:8], 16)
+    prompt = GIF_BG_PROMPTS[seed % len(GIF_BG_PROMPTS)]
+    if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
+        try:
+            raw = await cloudflare_generate(prompt, client)
+            dbg(f"gif bg cloudflare returned {len(raw)} bytes")
+            return crop_watermark(raw)
+        except Exception as e:
+            dbg(f"gif bg cloudflare failed ({type(e).__name__}: {e}); trying pollinations")
+    raw = await pollinations_retry(prompt, None, client)
+    dbg(f"gif bg pollinations returned {len(raw)} bytes")
+    return crop_watermark(raw)
+
+
+def _make_name_gif_ai(name, bg_bytes, size=480, frames=20, fps=10):
+    """Blocking: AI background + the name drawn crisply on top in PIL
+    (Vazirmatn + glow), slow background zoom, shine band, drifting dots."""
+    from PIL import Image, ImageDraw, ImageFilter
+    _ensure_gif_font()
+    bg0 = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+    w, h = bg0.size
+    side = min(w, h)
+    bg0 = bg0.crop(((w - side) // 2, (h - side) // 2,
+                    (w + side) // 2, (h + side) // 2)).resize((520, 520), Image.LANCZOS)
+    seed = int(hashlib.md5(name.encode("utf-8")).hexdigest()[:8], 16)
+    accent = tuple((GIF_PALETTES[seed % len(GIF_PALETTES)][0][i]
+                    + GIF_PALETTES[seed % len(GIF_PALETTES)][1][i]) // 2 for i in range(3))
+    disp = _shape_text(name)
+    font_size = 200
+    while font_size > 30:
+        font = _load_gif_font(font_size)
+        probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        bbox = probe.textbbox((0, 0), disp, font=font)
+        if bbox[2] - bbox[0] <= size - 60:
+            break
+        font_size -= 8
+    rng = random.Random(seed)
+    dots = [(rng.uniform(0, size), rng.uniform(0, size),
+             rng.uniform(0.4, 1.4), rng.uniform(2, 5)) for _ in range(12)]
+    out = []
+    for f in range(frames):
+        zoom = 1.0 + 0.06 * f / frames
+        zw = int(520 / zoom)
+        x0 = (520 - zw) // 2
+        y0 = (520 - zw) // 2
+        frame = bg0.crop((x0, y0, x0 + zw, y0 + zw)).resize((size, size), Image.LANCZOS).convert("RGBA")
+        d0 = ImageDraw.Draw(frame, "RGBA")
+        tw = d0.textbbox((0, 0), disp, font=font)
+        tw, th = tw[2] - tw[0], tw[3] - tw[1]
+        cx, cy = (size - tw) // 2, (size - th) // 2 - 10
+        ov = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        # dark pill behind the text so it reads on any background
+        od.rounded_rectangle([cx - 28, cy - 18, cx + tw + 28, cy + th + 18],
+                             radius=40, fill=(0, 0, 0, 80))
+        for (x, y, sp, r) in dots:
+            yy = (y - f * sp * 3) % size
+            od.ellipse([x - r, yy - r, x + r, yy + r], fill=(255, 255, 255, 70))
+        bx = -140 + f * (size + 280) / frames
+        od.polygon([(bx, 0), (bx + 40, 0), (bx - 30, size), (bx - 70, size)],
+                   fill=(255, 255, 255, 55))
+        frame = Image.alpha_composite(frame, ov)
+        glow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.text((cx, cy), disp, font=font, fill=accent + (255,))
+        glow = glow.filter(ImageFilter.GaussianBlur(12))
+        frame = Image.alpha_composite(frame, glow)
+        d = ImageDraw.Draw(frame, "RGBA")
+        d.text((cx, cy), disp, font=font, fill=(255, 255, 255, 255))
+        out.append(frame.convert("P", palette=Image.ADAPTIVE, colors=256))
+    buf = io.BytesIO()
+    out[0].save(buf, format="GIF", save_all=True, append_images=out[1:],
+                duration=int(1000 / fps), loop=0, optimize=True)
+    return buf.getvalue()
+
+
 async def do_gif(update, context, uid, name):
     name = " ".join((name or "").split())[:40]
     if not name:
@@ -2570,7 +2655,7 @@ async def do_gif(update, context, uid, name):
     try:
         data = None
         if GEMINI_API_KEY:
-            # Beautiful name art first; falls back to the local gradient.
+            # Beautiful name art first; falls back to the free routes below.
             safe_name = name.replace("'", "").replace('"', "")
             art_prompt = (f"Stunning name art: the name '{safe_name}' written in elegant glowing "
                           "Persian calligraphy, large golden 3D letters with neon glow, centered on a "
@@ -2582,7 +2667,16 @@ async def do_gif(update, context, uid, name):
                 data = await asyncio.to_thread(_animate_image_gif, art)
                 dbg(f"gif uid={uid} gemini art {len(data)} bytes")
             except Exception as e:
-                dbg(f"gif gemini art failed ({type(e).__name__}: {e}); falling back to gradient")
+                dbg(f"gif gemini art failed ({type(e).__name__}: {e}); trying AI background")
+        if data is None:
+            # Free AI background + the name drawn crisply on top in PIL.
+            try:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    bg = await _gif_background(name, client)
+                data = await asyncio.to_thread(_make_name_gif_ai, name, bg)
+                dbg(f"gif uid={uid} ai-bg {len(data)} bytes")
+            except Exception as e:
+                dbg(f"gif ai-bg failed ({type(e).__name__}: {e}); falling back to gradient")
         if data is None:
             data = await asyncio.to_thread(_make_name_gif, name)
         bump_gif_count(uid)
@@ -3350,10 +3444,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.12.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.13.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.12.0 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.13.0 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
