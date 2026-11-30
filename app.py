@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.10.3 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.11.0 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -9,7 +9,11 @@ Angel AI bot v3.10.3 — a complete Grok-style AI bot for Telegram.
 - Text-to-video via Pollinations video API (wan-2.2-fast, 5 s, 720p,
   vertical): /video <prompt>, 1 free video/day (admins unlimited).
   Also in groups: «انجل ویدئو ...» makes a video. Costs Pollen
-  (~0.05 per clip); the bot refuses when the balance is out.
+  (~0.05 per clip); when the paid balance is out, the bot falls back
+  to a FREE animated clip: it generates a still image and Ken Burns
+  it into a 5 s vertical video with ffmpeg — no Pollen needed.
+- Name GIFs: /gif <name> or «انجل گیف اسم X» makes a 2 s animated
+  GIF of the name (Vazirmatn font, proper Persian shaping), 5/day.
 - Music finder: "آهنگ ..." searches YouTube (yt-dlp, android client),
   shows the top 3 matches to pick from, and sends the song as mp3.
 - AI chat via the user's Codex Relay key (OpenAI-compatible API).
@@ -64,8 +68,10 @@ except FileNotFoundError:
     pass
 
 import asyncio
+import hashlib
 import io
 import logging
+import math
 import random
 import re
 import shutil
@@ -150,6 +156,10 @@ VIDEO_DAILY_LIMIT = int(_os.environ.get("VIDEO_DAILY_LIMIT", "1"))
 VIDEO_MODEL = _os.environ.get("VIDEO_MODEL", "alibaba/wan-2.2-fast").strip()
 VIDEO_DURATION = int(_os.environ.get("VIDEO_DURATION", "5"))
 VIDEO_MIN_BALANCE = 0.05  # Pollen needed for one 5 s wan-2.2-fast clip
+# Name GIFs: rendered locally with PIL (no API cost, no Pollen).
+GIF_DAILY_LIMIT = int(_os.environ.get("GIF_DAILY_LIMIT", "5"))
+GIF_FONT_URL = "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf"
+GIF_FONT_PATH = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "fonts", "Vazirmatn-Bold.ttf")
 # Cloudflare Workers AI (free tier: 10,000 neurons/day, resets 00:00 UTC).
 # Text-to-image ONLY: flux-1-schnell, ~57-173 images/day at 1024x1024.
 # Photo transform stays on Pollinations Kontext — Cloudflare has no
@@ -253,7 +263,7 @@ STYLE_ORDER = ["anime", "cartoon", "painting", "cyberpunk", "sketch", "popart"]
 # ---------------- i18n ----------------
 TEXTS = {
     "fa": {
-        "welcome": "👋 سلام! من **انجل** هستم، ربات هوش مصنوعی\n\n🎨 **تبدیل عکس** — عکست را بفرست تا به انیمه، کارتونی، نقاشی و... تبدیلش کنم\n🖼️ **ساخت عکس** — یک جمله بنویس تا عکسش را بسازم\n🎬 **ساخت ویدیو** — یک جمله بنویس تا ویدیوی کوتاهش را بسازم\n💬 **چت هوشمند** — هر سوالی داری بپرس\n🎙️ **پیام صوتی** — پیام صوتی یا فایل صوتی بفرست تا گوش کنم و جواب بدهم\n🔊 **جواب صوتی** — بنویس «ویس بده» یا پیام صوتی بفرست تا جواب را با صدا بشنوی\n🎭 **پرسوناها** — شخصیت ربات را عوض کن\n🤝 **معرفی دوستان** — با لینک دعوتت اعتبار رایگان بگیر\n\nاز دکمه‌های پایین انتخاب کن 👇\n\nهر روز {limit} تبدیل عکس، {chat_limit} پیام چت و {voice_limit} پیام صوتی و {tts_limit} جواب صوتی و {video_limit} ویدیو رایگان داری ✨",
+        "welcome": "👋 سلام! من **انجل** هستم، ربات هوش مصنوعی\n\n🎨 **تبدیل عکس** — عکست را بفرست تا به انیمه، کارتونی، نقاشی و... تبدیلش کنم\n🖼️ **ساخت عکس** — یک جمله بنویس تا عکسش را بسازم\n🎬 **ساخت ویدیو** — یک جمله بنویس تا ویدیوی کوتاهش را بسازم\n🎁 **گیف اسم** — /gif و یک اسم بنویس تا گیف متحرکش را بسازم\n💬 **چت هوشمند** — هر سوالی داری بپرس\n🎙️ **پیام صوتی** — پیام صوتی یا فایل صوتی بفرست تا گوش کنم و جواب بدهم\n🔊 **جواب صوتی** — بنویس «ویس بده» یا پیام صوتی بفرست تا جواب را با صدا بشنوی\n🎭 **پرسوناها** — شخصیت ربات را عوض کن\n🤝 **معرفی دوستان** — با لینک دعوتت اعتبار رایگان بگیر\n\nاز دکمه‌های پایین انتخاب کن 👇\n\nهر روز {limit} تبدیل عکس، {chat_limit} پیام چت و {voice_limit} پیام صوتی و {tts_limit} جواب صوتی و {video_limit} ویدیو و {gif_limit} گیف رایگان داری ✨",
         "choose_style": "🎨 چه سبکی می‌خوای؟",
         "generating": "⏳ دارم می‌سازمش... چند ثانیه صبر کن",
         "thinking": "💭 دارم فکر می‌کنم...",
@@ -286,7 +296,7 @@ TEXTS = {
         "lang": "🌐 زبان رو انتخاب کن:",
         "lang_set": "✅ زبان فارسی شد",
         "id": "🆔 آیدی عددی تو: `{uid}`",
-        "help": "🎨 راهنما\n\n🎨 تبدیل عکس: عکس بفرست → سبک انتخاب کن → تحویل بگیر\n🖼️ ساخت عکس: حالت ساخت عکس را انتخاب کن و یک جمله بنویس\n🎬 ساخت ویدیو: /video و یک جمله بنویس تا ویدیوی ۵ ثانیه‌ای بسازم (هر روز ۱ ویدیوی رایگان)\n💬 چت هوشمند: حالت چت را انتخاب کن و سوالت را بپرس\n🎙️ پیام صوتی: پیام صوتی یا فایل صوتی بفرست تا گوش کنم و با متن و صدا جواب بدهم\n🔊 جواب صوتی: پیام صوتی بفرست یا در پیامت بنویس «ویس بده» تا جواب را با صدا بشنوی\n🎭 /role برای عوض‌کردن شخصیت ربات\n👤 /profile برای دیدن پروفایل و لینک دعوتت\n⭐ /premium برای پلن‌های ساخت عکس بیشتر\n🧹 /reset برای پاک‌کردن حافظه‌ی گفتگو\n🌐 /lang برای تغییر زبان\n🆔 /id برای دیدن آیدی عددی",
+        "help": "🎨 راهنما\n\n🎨 تبدیل عکس: عکس بفرست → سبک انتخاب کن → تحویل بگیر\n🖼️ ساخت عکس: حالت ساخت عکس را انتخاب کن و یک جمله بنویس\n🎬 ساخت ویدیو: /video و یک جمله بنویس تا ویدیوی ۵ ثانیه‌ای بسازم (هر روز ۱ ویدیوی رایگان)\n🎁 گیف اسم: /gif و یک اسم بنویس تا گیف متحرکش را بسازم (هر روز ۵ گیف رایگان)\n💬 چت هوشمند: حالت چت را انتخاب کن و سوالت را بپرس\n🎙️ پیام صوتی: پیام صوتی یا فایل صوتی بفرست تا گوش کنم و با متن و صدا جواب بدهم\n🔊 جواب صوتی: پیام صوتی بفرست یا در پیامت بنویس «ویس بده» تا جواب را با صدا بشنوی\n🎭 /role برای عوض‌کردن شخصیت ربات\n👤 /profile برای دیدن پروفایل و لینک دعوتت\n⭐ /premium برای پلن‌های ساخت عکس بیشتر\n🧹 /reset برای پاک‌کردن حافظه‌ی گفتگو\n🌐 /lang برای تغییر زبان\n🆔 /id برای دیدن آیدی عددی",
         "mode_chat": "💬 حالت چت هوشمند فعال شد — سوالت را بپرس",
         "mode_image": "🖼️ حالت ساخت عکس فعال شد — یک جمله بنویس تا عکسش را بسازم",
         "mode_photo": "🎨 حالت تبدیل عکس فعال شد — عکست را بفرست",
@@ -299,11 +309,16 @@ TEXTS = {
         "mode_video": "🎬 حالت ساخت ویدیو فعال شد — یک جمله بنویس تا ویدیوی ۵ ثانیه‌ای بسازم",
         "video_generating": "🎬 دارم ویدیو را می‌سازم... ممکن است ۱ تا ۲ دقیقه طول بکشد ⏳",
         "video_done": "🎬 اینم ویدیویی که ساختم\n\nساخته شده با @angel1ai_bot ✨",
+        "video_done_fallback": "🎬 این کلیپ متحرک از روی عکس ساخته شد\n\nساخته شده با @angel1ai_bot ✨",
         "video_limit": "😢 سهمیه ویدیوی امروزت تموم شد! هر روز {limit} ویدیو می‌تونی بسازی — فردا دوباره بیا ✨",
         "video_no_key": "😕 ساخت ویدیو هنوز فعال نشده است",
         "video_no_balance": "😕 موجودی Pollinations برای ساخت ویدیو کافی نیست — باید شارژ شود",
         "video_quest_only": "😕 ساخت ویدیو فعلاً ممکن نیست، بعداً دوباره امتحان کن",
         "video_hint": "🎬 برای ساخت ویدیو، یک جمله بنویس؛ مثلاً: /video غروب خورشید روی دریا",
+        "gif_hint": "🎁 برای ساخت گیف اسم، یک اسم بنویس؛ مثلاً: /gif صام",
+        "gif_generating": "🎁 دارم گیفت را می‌سازم...",
+        "gif_done": "🎁 اینم گیف اسم تو\n\nساخته شده با @angel1ai_bot ✨",
+        "gif_limit": "😢 سهمیه گیف امروزت تموم شد! هر روز {limit} گیف می‌تونی بسازی — فردا دوباره بیا ✨",
         "mode_music": "حالت موزیک‌یاب فعال شد. اسم آهنگ و خواننده را بفرست؛ مثلاً: محسن یگانه بگو دوستم داری",
         "music_hint": "اسم آهنگ را بعد از «آهنگ» بنویس؛ مثلاً: آهنگ محسن یگانه بگو دوستم داری",
         "music_searching": "{q}",
@@ -340,7 +355,7 @@ TEXTS = {
         "premium_bought": "🎉 پریمیوم {plan} فعال شد! تا {date} تعداد {left} عکس داری ✨",
         "ref_notify": "🎉 یک دوست با لینک تو وارد ربات شد! +۳ اعتبار عکس گرفتی ⚡",
         "ref_welcome": "\n\n🎁 با لینک دعوت اومدی! +۲ اعتبار عکس هدیه گرفتی ⚡",
-        "group_intro": "👋 سلام! من انجل هستم — برای حرف‌زدن با من، من را منشن کن (@angel1ai_bot)، به پیام من ریپلای بده، یا کلمه‌ی «انجل» را در پیامت بنویس.\n🎬 برای ویدیو بنویس: «انجل ویدئو تبریک روز مادر»",
+        "group_intro": "👋 سلام! من انجل هستم — برای حرف‌زدن با من، من را منشن کن (@angel1ai_bot)، به پیام من ریپلای بده، یا کلمه‌ی «انجل» را در پیامت بنویس.\n🎬 برای ویدیو بنویس: «انجل ویدئو تبریک روز مادر»\n🎁 برای گیف اسم بنویس: «انجل گیف اسم صام»",
         "group_stats": "📊 آمار گروه\n\n💬 پیام‌های جواب‌داده‌شده: {n}",
         "reset_done": "✅ حافظه‌ی گفتگو پاک شد — از اول شروع می‌کنیم",
         "settings_user": "⚙️ تنظیمات",
@@ -385,7 +400,7 @@ TEXTS = {
         "lang": "🌐 Choose your language:",
         "lang_set": "✅ Language set to English",
         "id": "🆔 Your numeric ID: `{uid}`",
-        "help": "🎨 Help\n\n🎨 Photo stylizer: send a photo → pick a style → get it back\n🖼️ Image maker: pick image mode and write a sentence\n🎬 Video maker: /video and a sentence to make a 5-second video (1 free video a day)\n💬 Smart chat: pick chat mode and ask your question\n🎙️ Voice message: send a voice message or an audio file and I will listen and answer in text and voice\n🔊 Voice replies: send a voice message, or write “voice” in your message, to hear the answer spoken in Persian\n🎭 /role to change the bot's persona\n👤 /profile to see your profile and invite link\n⭐ /premium for more image-generation plans\n🧹 /reset to clear the chat history\n🌐 /lang to change language\n🆔 /id to see your numeric ID",
+        "help": "🎨 Help\n\n🎨 Photo stylizer: send a photo → pick a style → get it back\n🖼️ Image maker: pick image mode and write a sentence\n🎬 Video maker: /video and a sentence to make a 5-second video (1 free video a day)\n🎁 Name GIF: /gif and a name to make an animated GIF of it (5 free GIFs a day)\n💬 Smart chat: pick chat mode and ask your question\n🎙️ Voice message: send a voice message or an audio file and I will listen and answer in text and voice\n🔊 Voice replies: send a voice message, or write “voice” in your message, to hear the answer spoken in Persian\n🎭 /role to change the bot's persona\n👤 /profile to see your profile and invite link\n⭐ /premium for more image-generation plans\n🧹 /reset to clear the chat history\n🌐 /lang to change language\n🆔 /id to see your numeric ID",
         "mode_chat": "💬 Smart chat mode is on — ask your question",
         "mode_image": "🖼️ Image maker mode is on — write a sentence and I will generate its picture",
         "mode_photo": "🎨 Photo stylizer mode is on — send your photo",
@@ -398,11 +413,16 @@ TEXTS = {
         "mode_video": "🎬 Video maker mode is on — write a sentence and I will make a 5-second video of it",
         "video_generating": "🎬 Making your video... it can take 1–2 minutes ⏳",
         "video_done": "🎬 Here is the video I made\n\nMade with @angel1ai_bot ✨",
+        "video_done_fallback": "🎬 This animated clip was made from a photo\n\nMade with @angel1ai_bot ✨",
         "video_limit": "😢 You used up today's video! You get {limit} free video every day — come back tomorrow ✨",
         "video_no_key": "😕 Video making is not enabled yet",
         "video_no_balance": "😕 The Pollinations balance is too low to make a video — it needs a top-up",
         "video_quest_only": "😕 Video making isn't possible right now — please try again later",
         "video_hint": "🎬 To make a video, write a sentence, e.g.: /video sunset over the sea",
+        "gif_hint": "🎁 To make a name GIF, write a name, e.g.: /gif Sam",
+        "gif_generating": "🎁 Making your GIF...",
+        "gif_done": "🎁 Here is your name GIF\n\nMade with @angel1ai_bot ✨",
+        "gif_limit": "😢 You have used today's GIFs! You can make {limit} free GIFs a day — come back tomorrow ✨",
         "mode_music": "Music finder mode on. Send the song and singer name, e.g.: Mohsen Yeganeh Dooset Daram",
         "music_hint": "Write the song name after 'music', e.g.: music Mohsen Yeganeh Dooset Daram",
         "music_searching": "{q}",
@@ -439,7 +459,7 @@ TEXTS = {
         "premium_bought": "🎉 Premium {plan} activated! You have {left} images until {date} ✨",
         "ref_notify": "🎉 A friend joined via your link! You got +3 photo credits ⚡",
         "ref_welcome": "\n\n🎁 You came with an invite link! You got +2 photo credits as a gift ⚡",
-        "group_intro": "👋 Hi! I am Angel — to talk to me, mention me (@angel1ai_bot), reply to one of my messages, or write the word «انجل» in your message.\n🎬 For a video, write: «انجل ویدئو تبریک روز مادر»",
+        "group_intro": "👋 Hi! I am Angel — to talk to me, mention me (@angel1ai_bot), reply to one of my messages, or write the word «انجل» in your message.\n🎬 For a video, write: «انجل ویدئو تبریک روز مادر»\n🎁 For a name GIF, write: «انجل گیف اسم صام»",
         "group_stats": "📊 Group stats\n\n💬 Messages answered: {n}",
         "reset_done": "✅ Chat history cleared — starting fresh",
         "settings_user": "⚙️ Settings",
@@ -467,6 +487,7 @@ def db():
         _db.execute("CREATE TABLE IF NOT EXISTS tts_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS music_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS video_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
+        _db.execute("CREATE TABLE IF NOT EXISTS gif_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT, ts INTEGER)")
         _db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         _db.execute("CREATE TABLE IF NOT EXISTS credits (user_id INTEGER PRIMARY KEY, balance INTEGER DEFAULT 0)")
@@ -598,6 +619,25 @@ def bump_video_count(uid):
     d = date.today().isoformat()
     db().execute(
         "INSERT INTO video_daily (user_id, date, count) VALUES (?, ?, 1) "
+        "ON CONFLICT(user_id, date) DO UPDATE SET count = count + 1",
+        (uid, d),
+    )
+    db().commit()
+
+
+def gif_limit():
+    return int(get_setting("gif_limit", GIF_DAILY_LIMIT))
+
+
+def gif_today_count(uid):
+    row = db().execute("SELECT count FROM gif_daily WHERE user_id=? AND date=?", (uid, date.today().isoformat())).fetchone()
+    return row[0] if row else 0
+
+
+def bump_gif_count(uid):
+    d = date.today().isoformat()
+    db().execute(
+        "INSERT INTO gif_daily (user_id, date, count) VALUES (?, ?, 1) "
         "ON CONFLICT(user_id, date) DO UPDATE SET count = count + 1",
         (uid, d),
     )
@@ -1247,7 +1287,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     welcome = t(uid, "welcome", limit=photo_limit(), chat_limit=chat_limit(),
                 voice_limit=voice_limit(), tts_limit=tts_limit(),
-                video_limit=video_limit())
+                video_limit=video_limit(), gif_limit=gif_limit())
     if ref_bonus:
         welcome += t(uid, "ref_welcome")
     await update.message.reply_text(
@@ -1584,6 +1624,14 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(t(uid, "video_hint"))
             return
         await do_video(update, context, uid, video_prompt)
+        return
+    # "انجل گیف اسم ..." in a group: make an animated name GIF
+    gif_name = parse_gif_request(cleaned)
+    if gif_name is not None:
+        if not gif_name:
+            await msg.reply_text(t(uid, "gif_hint"))
+            return
+        await do_gif(update, context, uid, gif_name)
         return
     await do_chat(update, context, uid, cleaned)
 
@@ -2126,6 +2174,62 @@ async def pollinations_balance(client: httpx.AsyncClient):
     return None
 
 
+async def _safe_delete(msg):
+    """Delete a status message; ignore it if it is already gone."""
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
+def _ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def _ken_burns_mp4(img_bytes: bytes, duration=5) -> bytes:
+    """Slow zoom-in on a still image -> vertical mp4 (ffmpeg zoompan)."""
+    tmpdir = tempfile.mkdtemp(prefix="kb_", dir=_music_tmpdir())
+    try:
+        src = _os.path.join(tmpdir, "in.jpg")
+        dst = _os.path.join(tmpdir, "out.mp4")
+        with open(src, "wb") as f:
+            f.write(img_bytes)
+        frames = duration * 25
+        subprocess.run(
+            [_ffmpeg_exe(), "-y", "-v", "error", "-loop", "1", "-framerate", "25",
+             "-i", src, "-vf",
+             f"zoompan=z='min(zoom+0.0015,1.18)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=720x1280:fps=25",
+             "-t", str(duration), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-movflags", "+faststart", dst],
+            check=True, capture_output=True, timeout=120)
+        with open(dst, "rb") as f:
+            return f.read()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def animated_image_video(prompt: str) -> bytes:
+    """Free video fallback: generate a still image (Cloudflare first,
+    Pollinations as backup), then Ken Burns it into a 5 s vertical mp4.
+    No Pollen is spent."""
+    rich_prompt = await expand_image_prompt(prompt)
+    async with httpx.AsyncClient(trust_env=False) as client:
+        if CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID:
+            try:
+                raw = await cloudflare_generate(rich_prompt, client)
+            except Exception as e:
+                dbg(f"video fallback cloudflare failed ({type(e).__name__}: {e}); trying pollinations")
+                raw = await pollinations_retry(rich_prompt, None, client)
+        else:
+            raw = await pollinations_retry(rich_prompt, None, client)
+    img = crop_watermark(raw)
+    return await asyncio.to_thread(_ken_burns_mp4, img)
+
+
 async def pollinations_video(prompt: str, client: httpx.AsyncClient) -> bytes:
     """Text-to-video via Pollinations gen endpoint. Returns MP4 bytes.
     Raises RuntimeError("busy") on 429 (rate limit), "no_balance" on a
@@ -2168,49 +2272,61 @@ async def pollinations_video(prompt: str, client: httpx.AsyncClient) -> bytes:
 
 
 async def do_video(update, context, uid, prompt):
-    if not POLLINATIONS_API_KEY:
-        await update.message.reply_text(t(uid, "video_no_key"))
-        return
     if not is_admin(uid) and video_today_count(uid) >= video_limit():
         await update.message.reply_text(t(uid, "video_limit", limit=video_limit()))
         return
     status = await update.message.reply_text(t(uid, "video_generating"))
+    video = None
+    fallback = False
+    err_kind = None
     try:
         async with httpx.AsyncClient(trust_env=False) as client:
             balance = await pollinations_balance(client)
             if balance is not None and balance < VIDEO_MIN_BALANCE:
-                dbg(f"video refused: pollen balance {balance} < {VIDEO_MIN_BALANCE}")
-                await status.delete()
-                await update.message.reply_text(t(uid, "video_no_balance"))
-                return
+                raise RuntimeError("no_balance")
             video = await pollinations_video(prompt, client)
             dbg(f"video uid={uid} generated {len(video)} bytes")
+    except RuntimeError as e:
+        err_kind = str(e)
+        dbg(f"video pollinations failed: {err_kind}")
+    except Exception as e:
+        err_kind = "error"
+        dbg(f"video pollinations FAILED {type(e).__name__}: {e}")
+    if video is None and err_kind in ("busy", "no_balance", "quest_only", "no_key"):
+        # Free fallback: animate a generated still image (no Pollen spent).
+        try:
+            video = await animated_image_video(prompt)
+            fallback = True
+            dbg(f"video uid={uid} fallback clip {len(video)} bytes")
+        except Exception as e:
+            dbg(f"video fallback FAILED {type(e).__name__}: {e}")
+    if video is None:
+        await _safe_delete(status)
+        if err_kind == "busy":
+            msg = t(uid, "busy")
+        elif err_kind == "no_key":
+            msg = t(uid, "video_no_key")
+        elif err_kind == "quest_only":
+            msg = t(uid, "video_quest_only")
+        elif err_kind == "no_balance":
+            msg = t(uid, "video_no_balance")
+        else:
+            msg = t(uid, "error")
+        await update.message.reply_text(msg)
+        return
+    try:
         if len(video) > 45 * 1024 * 1024:  # cloud Bot API cap is ~49 MB
             raise RuntimeError("video too big")
         bump_video_count(uid)  # spent only on success, unlike photos
         buf = io.BytesIO(video)
         buf.name = "video.mp4"
-        await status.delete()
-        await update.message.reply_video(buf, caption=t(uid, "video_done"),
-                                         supports_streaming=True)
-    except RuntimeError as e:
-        dbg(f"video RuntimeError: {e}")
-        await status.delete()
-        if str(e) == "busy":
-            msg = t(uid, "busy")
-        elif str(e) == "no_key":
-            msg = t(uid, "video_no_key")
-        elif str(e) == "quest_only":
-            msg = t(uid, "video_quest_only")
-        elif str(e) == "no_balance":
-            msg = t(uid, "video_no_balance")
-        else:
-            msg = t(uid, "error")
-        await update.message.reply_text(msg)
+        await _safe_delete(status)
+        caption = t(uid, "video_done_fallback") if fallback else t(uid, "video_done")
+        await update.message.reply_video(buf, caption=caption, supports_streaming=True)
     except Exception as e:
-        dbg(f"video FAILED {type(e).__name__}: {e}\n{traceback.format_exc()}")
-        log.exception("video failed")
-        await status.delete()
+        dbg(f"video send FAILED {type(e).__name__}: {e}")
+        log.exception("video send failed")
+        await _safe_delete(status)
         await update.message.reply_text(t(uid, "error"))
 
 
@@ -2227,6 +2343,157 @@ async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(t(uid, "video_hint"))
         return
     await do_video(update, context, uid, prompt)
+
+
+# ---------------- name GIFs ----------------
+GIF_WORDS = ("گیف", "gif")
+GIF_DROP_TOKENS = {"اسم", "بساز", "بفرست", "درست", "کن", "بده", "گیف", "gif", "انجل", "@angel1ai_bot"}
+GIF_PALETTES = [((124, 58, 237), (219, 39, 119)), ((8, 145, 178), (34, 197, 94)),
+                ((234, 88, 12), (250, 204, 21)), ((37, 99, 235), (6, 182, 212))]
+
+
+def parse_gif_request(text):
+    """«انجل گیف اسم صام بساز» -> 'صام'. None when not a GIF request."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    words = re.split(r"[\s\u200c]+", s)
+    if not any(w == "گیف" or w.lower() == "gif" for w in words):
+        return None
+    name = [w for w in words if w.lower() not in GIF_DROP_TOKENS]
+    return " ".join(name[:2])
+
+
+def _shape_text(text):
+    """Persian shaping + bidi so PIL draws joined letters in order."""
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        return get_display(arabic_reshaper.reshape(text))
+    except Exception:
+        return text
+
+
+def _ensure_gif_font():
+    """Download Vazirmatn Bold once into fonts/ (runtime, not deploy)."""
+    if _os.path.exists(GIF_FONT_PATH):
+        return
+    try:
+        _os.makedirs(_os.path.dirname(GIF_FONT_PATH), exist_ok=True)
+        import urllib.request
+        urllib.request.urlretrieve(GIF_FONT_URL, GIF_FONT_PATH)
+        dbg("gif font downloaded")
+    except Exception as e:
+        dbg(f"gif font download failed: {e}")
+
+
+def _load_gif_font(size):
+    from PIL import ImageFont
+    try:
+        if _os.path.exists(GIF_FONT_PATH):
+            return ImageFont.truetype(GIF_FONT_PATH, size)
+    except Exception:
+        pass
+    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        try:
+            if _os.path.exists(path):
+                return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _make_name_gif(name, size=480, frames=20, fps=10):
+    """Blocking: render a 2 s animated name GIF (gradient + glow + shine)."""
+    from PIL import Image, ImageDraw, ImageFilter
+    _ensure_gif_font()
+    seed = int(hashlib.md5(name.encode("utf-8")).hexdigest()[:8], 16)
+    rng = random.Random(seed)
+    top0, bot0 = GIF_PALETTES[seed % len(GIF_PALETTES)]
+    top1, bot1 = GIF_PALETTES[(seed + 1) % len(GIF_PALETTES)]
+    accent = tuple((top0[i] + bot0[i]) // 2 for i in range(3))
+    disp = _shape_text(name)
+    font_size = 200
+    while font_size > 30:
+        font = _load_gif_font(font_size)
+        probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+        bbox = probe.textbbox((0, 0), disp, font=font)
+        if bbox[2] - bbox[0] <= size - 60:
+            break
+        font_size -= 8
+    dots = [(rng.uniform(0, size), rng.uniform(0, size),
+             rng.uniform(0.4, 1.4), rng.uniform(2, 5)) for _ in range(14)]
+    out = []
+    for f in range(frames):
+        t = f / frames
+        top = tuple(int(top0[i] + (top1[i] - top0[i]) * (0.5 + 0.5 * math.sin(2 * math.pi * t))) for i in range(3))
+        bot = tuple(int(bot0[i] + (bot1[i] - bot0[i]) * (0.5 + 0.5 * math.sin(2 * math.pi * t + 1.0))) for i in range(3))
+        grad = Image.new("RGB", (1, size))
+        px = grad.load()
+        for y in range(size):
+            px[0, y] = tuple(int(top[i] + (bot[i] - top[i]) * y / size) for i in range(3))
+        img = grad.resize((size, size)).convert("RGBA")
+        ov = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        for (x, y, sp, r) in dots:
+            yy = (y - f * sp * 3) % size
+            od.ellipse([x - r, yy - r, x + r, yy + r], fill=(255, 255, 255, 70))
+        bx = -140 + f * (size + 280) / frames
+        od.polygon([(bx, 0), (bx + 40, 0), (bx - 30, size), (bx - 70, size)],
+                   fill=(255, 255, 255, 60))
+        img = Image.alpha_composite(img, ov)
+        d = ImageDraw.Draw(img, "RGBA")
+        tw = d.textbbox((0, 0), disp, font=font)
+        tw, th = tw[2] - tw[0], tw[3] - tw[1]
+        cx, cy = (size - tw) // 2, (size - th) // 2 - 10
+        glow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        gd.text((cx, cy), disp, font=font, fill=accent + (255,))
+        glow = glow.filter(ImageFilter.GaussianBlur(12))
+        img = Image.alpha_composite(img, glow)
+        d = ImageDraw.Draw(img, "RGBA")
+        d.text((cx, cy), disp, font=font, fill=(255, 255, 255, 255))
+        out.append(img.convert("P", palette=Image.ADAPTIVE, colors=256))
+    buf = io.BytesIO()
+    out[0].save(buf, format="GIF", save_all=True, append_images=out[1:],
+                duration=int(1000 / fps), loop=0, optimize=True)
+    return buf.getvalue()
+
+
+async def do_gif(update, context, uid, name):
+    name = " ".join((name or "").split())[:40]
+    if not name:
+        await update.message.reply_text(t(uid, "gif_hint"))
+        return
+    if not is_admin(uid) and gif_today_count(uid) >= gif_limit():
+        await update.message.reply_text(t(uid, "gif_limit", limit=gif_limit()))
+        return
+    status = await update.message.reply_text(t(uid, "gif_generating"))
+    try:
+        data = await asyncio.to_thread(_make_name_gif, name)
+        bump_gif_count(uid)
+        buf = io.BytesIO(data)
+        buf.name = "name.gif"
+        await _safe_delete(status)
+        await update.message.reply_animation(buf, caption=t(uid, "gif_done"))
+    except Exception as e:
+        dbg(f"gif FAILED {type(e).__name__}: {e}\n{traceback.format_exc()}")
+        log.exception("gif failed")
+        await _safe_delete(status)
+        await update.message.reply_text(t(uid, "error"))
+
+
+async def cmd_gif(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    ensure_user(uid)
+    if not is_private(update):
+        await update.message.reply_text(t(uid, "need_dm"))
+        return
+    if not await gate(update, context):
+        return
+    name = " ".join(context.args or []).strip()
+    await do_gif(update, context, uid, name)
 
 
 async def do_text_to_image(update, context, uid, prompt):
@@ -2955,6 +3222,7 @@ def main():
     app.add_handler(CommandHandler("profile", cmd_profile))
     app.add_handler(CommandHandler("premium", cmd_premium))
     app.add_handler(CommandHandler("video", cmd_video))
+    app.add_handler(CommandHandler("gif", cmd_gif))
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("stats", cmd_stats))
@@ -2969,7 +3237,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.10.3 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
+    log.info("Angel AI bot v3.11.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
