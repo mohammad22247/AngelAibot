@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.10.2 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.10.3 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -302,7 +302,7 @@ TEXTS = {
         "video_limit": "😢 سهمیه ویدیوی امروزت تموم شد! هر روز {limit} ویدیو می‌تونی بسازی — فردا دوباره بیا ✨",
         "video_no_key": "😕 ساخت ویدیو هنوز فعال نشده است",
         "video_no_balance": "😕 موجودی Pollinations برای ساخت ویدیو کافی نیست — باید شارژ شود",
-        "video_quest_only": "😕 کلید Pollinations ربات فقط اعتبار ماموریت (Quest) خرج می‌کند، ولی ساخت ویدیو به اعتبار پولی (Pollen) نیاز دارد — در enter.pollinations.ai برای همین کلید گزینه‌ی «Allow paid balance» را فعال کن",
+        "video_quest_only": "😕 ساخت ویدیو فعلاً ممکن نیست، بعداً دوباره امتحان کن",
         "video_hint": "🎬 برای ساخت ویدیو، یک جمله بنویس؛ مثلاً: /video غروب خورشید روی دریا",
         "mode_music": "حالت موزیک‌یاب فعال شد. اسم آهنگ و خواننده را بفرست؛ مثلاً: محسن یگانه بگو دوستم داری",
         "music_hint": "اسم آهنگ را بعد از «آهنگ» بنویس؛ مثلاً: آهنگ محسن یگانه بگو دوستم داری",
@@ -401,7 +401,7 @@ TEXTS = {
         "video_limit": "😢 You used up today's video! You get {limit} free video every day — come back tomorrow ✨",
         "video_no_key": "😕 Video making is not enabled yet",
         "video_no_balance": "😕 The Pollinations balance is too low to make a video — it needs a top-up",
-        "video_quest_only": "😕 The bot's Pollinations key only spends Quest balance, but video needs paid Pollen — enable «Allow paid balance» for this key at enter.pollinations.ai",
+        "video_quest_only": "😕 Video making isn't possible right now — please try again later",
         "video_hint": "🎬 To make a video, write a sentence, e.g.: /video sunset over the sea",
         "mode_music": "Music finder mode on. Send the song and singer name, e.g.: Mohsen Yeganeh Dooset Daram",
         "music_hint": "Write the song name after 'music', e.g.: music Mohsen Yeganeh Dooset Daram",
@@ -2969,7 +2969,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.10.2 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
+    log.info("Angel AI bot v3.10.3 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
