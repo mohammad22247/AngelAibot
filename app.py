@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.10.0 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.10.1 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -8,7 +8,8 @@ Angel AI bot v3.10.0 — a complete Grok-style AI bot for Telegram.
   neuron budget runs out.
 - Text-to-video via Pollinations video API (wan-2.2-fast, 5 s, 720p,
   vertical): /video <prompt>, 1 free video/day (admins unlimited).
-  Costs Pollen (~0.05 per clip); the bot refuses when the balance is out.
+  Also in groups: «انجل ویدئو ...» makes a video. Costs Pollen
+  (~0.05 per clip); the bot refuses when the balance is out.
 - Music finder: "آهنگ ..." searches YouTube (yt-dlp, android client),
   shows the top 3 matches to pick from, and sends the song as mp3.
 - AI chat via the user's Codex Relay key (OpenAI-compatible API).
@@ -338,7 +339,7 @@ TEXTS = {
         "premium_bought": "🎉 پریمیوم {plan} فعال شد! تا {date} تعداد {left} عکس داری ✨",
         "ref_notify": "🎉 یک دوست با لینک تو وارد ربات شد! +۳ اعتبار عکس گرفتی ⚡",
         "ref_welcome": "\n\n🎁 با لینک دعوت اومدی! +۲ اعتبار عکس هدیه گرفتی ⚡",
-        "group_intro": "👋 سلام! من انجل هستم — برای حرف‌زدن با من، من را منشن کن (@angel1ai_bot)، به پیام من ریپلای بده، یا کلمه‌ی «انجل» را در پیامت بنویس.",
+        "group_intro": "👋 سلام! من انجل هستم — برای حرف‌زدن با من، من را منشن کن (@angel1ai_bot)، به پیام من ریپلای بده، یا کلمه‌ی «انجل» را در پیامت بنویس.\n🎬 برای ویدیو بنویس: «انجل ویدئو تبریک روز مادر»",
         "group_stats": "📊 آمار گروه\n\n💬 پیام‌های جواب‌داده‌شده: {n}",
         "reset_done": "✅ حافظه‌ی گفتگو پاک شد — از اول شروع می‌کنیم",
         "settings_user": "⚙️ تنظیمات",
@@ -436,7 +437,7 @@ TEXTS = {
         "premium_bought": "🎉 Premium {plan} activated! You have {left} images until {date} ✨",
         "ref_notify": "🎉 A friend joined via your link! You got +3 photo credits ⚡",
         "ref_welcome": "\n\n🎁 You came with an invite link! You got +2 photo credits as a gift ⚡",
-        "group_intro": "👋 Hi! I am Angel — to talk to me, mention me (@angel1ai_bot), reply to one of my messages, or write the word «انجل» in your message.",
+        "group_intro": "👋 Hi! I am Angel — to talk to me, mention me (@angel1ai_bot), reply to one of my messages, or write the word «انجل» in your message.\n🎬 For a video, write: «انجل ویدئو تبریک روز مادر»",
         "group_stats": "📊 Group stats\n\n💬 Messages answered: {n}",
         "reset_done": "✅ Chat history cleared — starting fresh",
         "settings_user": "⚙️ Settings",
@@ -1574,6 +1575,14 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query is not None:
         await do_music_search(update, context, uid, query)
         return
+    # "انجل ویدئو ..." in a group: make a video, like in DMs
+    video_prompt = parse_video_request(cleaned)
+    if video_prompt is not None:
+        if not video_prompt:
+            await msg.reply_text(t(uid, "video_hint"))
+            return
+        await do_video(update, context, uid, video_prompt)
+        return
     await do_chat(update, context, uid, cleaned)
 
 
@@ -1653,6 +1662,30 @@ def parse_music_request(text):
             if rest and rest[0] in (" ", "\u200c", ":", "،"):
                 return rest.strip(" \u200c:،")
     return None
+
+
+VIDEO_WORDS = ("ویدئو", "ویدیو", "video", "کلیپ")
+
+
+def parse_video_request(text):
+    """'انجل ویدئو X' / 'ویدئو X' -> 'X'; no video word -> None;
+    video word with nothing after it -> ''. The video word may sit
+    anywhere in the sentence, not just at the start."""
+    s = (text or "").strip()
+    low = s.lower()
+    if not any(w in low for w in VIDEO_WORDS):
+        return None
+    for drop in ("انجل", "@angel1ai_bot"):
+        if drop in low:
+            s = re.sub(drop, "", s, flags=re.IGNORECASE).strip(" \u200c")
+            low = s.lower()
+    for w in VIDEO_WORDS:
+        if w in low:
+            s = re.sub(w, "", s, flags=re.IGNORECASE).strip(" \u200c")
+            low = s.lower()
+    # drop a trailing "بساز / بفرست / درست کن" — an instruction, not the scene
+    s = re.sub(r"\s*(بساز|بفرست|درست کن|ساخته بشه)\s*$", "", s).strip(" \u200c:،")
+    return s
 
 
 _music_deps_lock = threading.Lock()
@@ -2923,7 +2956,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.10.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
+    log.info("Angel AI bot v3.10.1 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
