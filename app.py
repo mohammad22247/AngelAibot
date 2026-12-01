@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.15.0 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.15.1 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -1724,12 +1724,17 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # VirusTotal. Needs VIRUSTOTAL_API_KEY in env (free key at
 # virustotal.com -> profile -> API key; 500 lookups/day). Without a key
 # the bot reports the hash + a VirusTotal link for a manual check.
+# Files over 20 MB cannot be downloaded via the standard Bot API, so for
+# those the bot fetches the file through the local Bot API server on
+# Oracle angel627 (LOCAL_BOT_API, cap 2000 MB) — see do_virus_check.
 VIRUSTOTAL_API_KEY = _os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
+LOCAL_BOT_API = _os.environ.get("LOCAL_BOT_API", "").strip().rstrip("/")
 _VT_HASH_URL = "https://www.virustotal.com/api/v3/files/{}"
 _VT_UPLOAD_URL = "https://www.virustotal.com/api/v3/files"
 _VT_ANALYSIS_URL = "https://www.virustotal.com/api/v3/analyses/{}"
 _VT_MAX_UPLOAD = 32 * 1024 * 1024  # free-tier upload cap
-_VT_MAX_DOWNLOAD = 20 * 1024 * 1024  # Bot API getFile cap (standard API)
+_VT_MAX_DOWNLOAD = 20 * 1024 * 1024  # standard Bot API getFile cap
+_VT_MAX_LOCAL_DOWNLOAD = 2000 * 1024 * 1024  # local Bot API cap
 _VIRUS_WORDS = ("ویروس", "ویروسی", "بررسی", "اسکن", "چک کن", "امن", "مخرب",
                 "بدافزار", "تروجان", "آلوده", "virus", "scan", "malware",
                 "check", "ویروسه", "خطرناک")
@@ -1794,14 +1799,34 @@ async def do_virus_check(update, context, uid, msg, document):
     status = await msg.reply_text(
         f"🔍 دارم «{file_name}» ({size_mb:.1f} مگابایت) را بررسی می‌کنم…")
     try:
-        if file_size > _VT_MAX_DOWNLOAD:
+        if file_size > _VT_MAX_LOCAL_DOWNLOAD:
             await status.edit_text(
-                f"⚠️ فایل «{file_name}» ({size_mb:.1f} مگابایت) بزرگ‌تر از حد دانلود ربات "
-                f"(۲۰ مگابایت) است و نمی‌توانم مستقیم اسکنش کنم.\n"
+                f"⚠️ فایل «{file_name}» ({size_mb:.1f} مگابایت) خیلی بزرگ است و "
+                f"نمی‌توانم دانلودش کنم.\n"
                 f"اگر فایل را در گوشی داری، خودت در virustotal.com آپلودش کن و نتیجه را ببین.")
             return
         tg_file = await context.bot.get_file(document.file_id)
-        data = bytes(await tg_file.download_as_bytearray())
+        if file_size <= _VT_MAX_DOWNLOAD:
+            data = bytes(await tg_file.download_as_bytearray())
+        else:
+            # Over the standard Bot API's 20 MB cap: fetch the file through
+            # the local Bot API server (cap 2000 MB). getFile above already
+            # gave us file_path; the local server serves the content at
+            # /file/bot<token>/<file_path>.
+            if not LOCAL_BOT_API or not BOT_TOKEN or not tg_file.file_path:
+                await status.edit_text(
+                    f"⚠️ فایل «{file_name}» ({size_mb:.1f} مگابایت) بزرگ‌تر از حد دانلود ربات "
+                    f"(۲۰ مگابایت) است و نمی‌توانم مستقیم اسکنش کنم.\n"
+                    f"اگر فایل را در گوشی داری، خودت در virustotal.com آپلودش کن و نتیجه را ببین.")
+                return
+            await status.edit_text(
+                f"📥 فایل «{file_name}» ({size_mb:.1f} مگابایت) بزرگ است؛ "
+                f"دارم با سرور محلی دانلودش می‌کنم…")
+            url = f"{LOCAL_BOT_API}/file/bot{BOT_TOKEN}/{tg_file.file_path}"
+            async with httpx.AsyncClient(trust_env=False, timeout=300) as client:
+                r = await client.get(url)
+                r.raise_for_status()
+                data = r.content
         sha256 = hashlib.sha256(data).hexdigest()
         vt_link = f"https://www.virustotal.com/gui/file/{sha256}"
         if not VIRUSTOTAL_API_KEY:
@@ -3698,10 +3723,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.15.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.15.1 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.15.0 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.15.1 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
