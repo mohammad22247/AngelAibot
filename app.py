@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.14.0 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.15.0 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -1669,6 +1669,12 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  "ON CONFLICT(chat_id) DO UPDATE SET messages = messages + 1, title=excluded.title",
                  (msg.chat_id, msg.chat.title or ""))
     db().commit()
+    # a file is attached (or replied to) + "انجل این فایل بررسی کن ویروسی
+    # نباشه": download it and check it with VirusTotal.
+    doc = _group_doc_to_check(msg)
+    if doc is not None and wants_virus_check(cleaned):
+        await do_virus_check(update, context, uid, msg, doc)
+        return
     # reply to a photo: stylize THAT photo ("انجل این عکس تبدیل به انیمه کن")
     replied_photo = replied_photo_id(msg)
     if replied_photo:
@@ -1710,6 +1716,163 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await do_gif(update, context, uid, gif_name)
         return
     await do_chat(update, context, uid, cleaned)
+
+
+# ---------------- virus / file check (VirusTotal) ----------------
+# A group member sends a file (APK etc.) and asks «انجل این فایل بررسی
+# کن ویروسی نباشه». The bot downloads it, hashes it (SHA256) and asks
+# VirusTotal. Needs VIRUSTOTAL_API_KEY in env (free key at
+# virustotal.com -> profile -> API key; 500 lookups/day). Without a key
+# the bot reports the hash + a VirusTotal link for a manual check.
+VIRUSTOTAL_API_KEY = _os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
+_VT_HASH_URL = "https://www.virustotal.com/api/v3/files/{}"
+_VT_UPLOAD_URL = "https://www.virustotal.com/api/v3/files"
+_VT_ANALYSIS_URL = "https://www.virustotal.com/api/v3/analyses/{}"
+_VT_MAX_UPLOAD = 32 * 1024 * 1024  # free-tier upload cap
+_VT_MAX_DOWNLOAD = 20 * 1024 * 1024  # Bot API getFile cap (standard API)
+_VIRUS_WORDS = ("ویروس", "ویروسی", "بررسی", "اسکن", "چک کن", "امن", "مخرب",
+                "بدافزار", "تروجان", "آلوده", "virus", "scan", "malware",
+                "check", "ویروسه", "خطرناک")
+
+
+def wants_virus_check(text: str) -> bool:
+    t = (text or "").lower()
+    return any(w in t for w in _VIRUS_WORDS)
+
+
+def _vt_verdict(stats: dict) -> str:
+    mal = int(stats.get("malicious", 0))
+    susp = int(stats.get("suspicious", 0))
+    harmless = int(stats.get("harmless", 0))
+    undet = int(stats.get("undetected", 0))
+    total = mal + susp + harmless + undet
+    if mal > 0:
+        return ("🔴 خطرناک", f"{mal} موتور از {total} موتور این فایل را مخرب تشخیص دادند"
+                + (f" ({susp} مشکوک)" if susp else ""))
+    if susp > 0:
+        return ("🟡 مشکوک", f"{susp} موتور از {total} موتور این فایل را مشکوک تشخیص دادند")
+    if total > 0:
+        return ("🟢 تمیز", f"هیچ موتوری از {total} موتور این فایل را مخرب تشخیص نداد")
+    return ("⚪ نامشخص", "نتیجه‌ای ثبت نشده است")
+
+
+async def _vt_lookup(client, sha256: str):
+    """Hash lookup. Returns (stats, None) or (None, 'not_found')."""
+    r = await client.get(_VT_HASH_URL.format(sha256),
+                         headers={"x-apikey": VIRUSTOTAL_API_KEY})
+    if r.status_code == 404:
+        return None, "not_found"
+    r.raise_for_status()
+    attrs = r.json().get("data", {}).get("attributes", {})
+    return attrs.get("last_analysis_stats") or {}, None
+
+
+async def _vt_upload_and_poll(client, data: bytes, file_name: str):
+    """Upload a new file and poll until the analysis completes."""
+    files = {"file": (file_name, data)}
+    r = await client.post(_VT_UPLOAD_URL, files=files,
+                          headers={"x-apikey": VIRUSTOTAL_API_KEY})
+    r.raise_for_status()
+    analysis_id = r.json()["data"]["id"]
+    for _ in range(30):  # up to ~60 s
+        await asyncio.sleep(2)
+        r = await client.get(_VT_ANALYSIS_URL.format(analysis_id),
+                             headers={"x-apikey": VIRUSTOTAL_API_KEY})
+        r.raise_for_status()
+        attrs = r.json().get("data", {}).get("attributes", {})
+        if attrs.get("status") == "completed":
+            return attrs.get("stats") or {}
+    return {}
+
+
+async def do_virus_check(update, context, uid, msg, document):
+    """Download a Telegram document, hash it, check VirusTotal, reply."""
+    file_name = document.file_name or "file"
+    file_size = document.file_size or 0
+    size_mb = file_size / (1024 * 1024)
+    vt_link = None
+    status = await msg.reply_text(
+        f"🔍 دارم «{file_name}» ({size_mb:.1f} مگابایت) را بررسی می‌کنم…")
+    try:
+        if file_size > _VT_MAX_DOWNLOAD:
+            await status.edit_text(
+                f"⚠️ فایل «{file_name}» ({size_mb:.1f} مگابایت) بزرگ‌تر از حد دانلود ربات "
+                f"(۲۰ مگابایت) است و نمی‌توانم مستقیم اسکنش کنم.\n"
+                f"اگر فایل را در گوشی داری، خودت در virustotal.com آپلودش کن و نتیجه را ببین.")
+            return
+        tg_file = await context.bot.get_file(document.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+        sha256 = hashlib.sha256(data).hexdigest()
+        vt_link = f"https://www.virustotal.com/gui/file/{sha256}"
+        if not VIRUSTOTAL_API_KEY:
+            await status.edit_text(
+                f"📄 فایل «{file_name}» ({size_mb:.1f} مگابایت)\n"
+                f"SHA256: `{sha256}`\n\n"
+                f"⚠️ کلید VirusTotal در ربات تنظیم نشده، پس نمی‌توانم خودم اسکن کنم.\n"
+                f"نتیجه را اینجا ببین:\n{vt_link}",
+                parse_mode="Markdown")
+            return
+        async with httpx.AsyncClient(trust_env=False, timeout=60) as client:
+            stats, err = await _vt_lookup(client, sha256)
+            if err == "not_found":
+                if len(data) > _VT_MAX_UPLOAD:
+                    await status.edit_text(
+                        f"📄 فایل «{file_name}» قبلاً در VirusTotal دیده نشده و "
+                        f"برای آپلود ({size_mb:.1f} مگابایت) بزرگ است.\n"
+                        f"خودت آپلودش کن:\n{vt_link}")
+                    return
+                await status.edit_text(
+                    f"📄 فایل «{file_name}» قبلاً در VirusTotal دیده نشده؛ "
+                    f"دارم آپلود و اسکنش می‌کنم…")
+                stats = await _vt_upload_and_poll(client, data, file_name)
+            label, detail = _vt_verdict(stats or {})
+            await status.edit_text(
+                f"{label} — «{file_name}» ({size_mb:.1f} مگابایت)\n{detail}\n\n"
+                f"جزئیات کامل:\n{vt_link}")
+    except Exception as e:
+        log.warning("virus check failed: %s", e)
+        await status.edit_text(
+            f"⚠️ بررسی «{file_name}» ناموفق بود ({e}).\n"
+            + (f"لینک بررسی دستی:\n{vt_link}" if vt_link else
+               "دوباره تلاش کن یا فایل را در virustotal.com بررسی کن."))
+
+
+def _group_doc_to_check(msg):
+    """Document to virus-check from a group message: the attached document,
+    or the document in the message being replied to. Returns it or None."""
+    if msg.document:
+        return msg.document
+    if msg.reply_to_message and msg.reply_to_message.document:
+        return msg.reply_to_message.document
+    return None
+
+
+async def on_group_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A document in a group with no caption (or a caption that did not
+    trigger the text handler): check it only if it replies to the bot."""
+    msg = update.message
+    if not msg or not msg.document:
+        return
+    if msg.caption:
+        return  # captioned documents are handled by on_group_text
+    replied = bool(msg.reply_to_message and msg.reply_to_message.from_user
+                   and msg.reply_to_message.from_user.id == context.bot.id)
+    if not replied:
+        return
+    uid = update.effective_user.id
+    ensure_user(uid)
+    await do_virus_check(update, context, uid, msg, msg.document)
+
+
+async def on_private_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A document in a DM: check it with VirusTotal (no trigger word
+    needed — sending a file to the bot is the request)."""
+    msg = update.message
+    if not msg or not msg.document:
+        return
+    uid = update.effective_user.id
+    ensure_user(uid)
+    await do_virus_check(update, context, uid, msg, msg.document)
 
 
 # ---------------- music finder ----------------
@@ -3530,13 +3693,15 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS, on_group_text))
     app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.GROUPS, on_group_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL & filters.ChatType.GROUPS, on_group_document))
+    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.AUDIO & filters.ChatType.PRIVATE, on_private_document))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.14.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.15.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.14.0 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.15.0 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
