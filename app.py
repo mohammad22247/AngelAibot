@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.15.1 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.15.2 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -1790,51 +1790,61 @@ async def _vt_upload_and_poll(client, data: bytes, file_name: str):
     return {}
 
 
+async def _local_get_file_path(file_id: str):
+    """getFile through the local Bot API (no 20 MB cap on the metadata).
+    Returns the file_path or None."""
+    url = f"{LOCAL_BOT_API}/bot{BOT_TOKEN}/getFile"
+    async with httpx.AsyncClient(trust_env=False, timeout=60) as client:
+        r = await client.post(url, json={"file_id": file_id})
+        r.raise_for_status()
+        d = r.json()
+    if not d.get("ok"):
+        return None
+    return (d.get("result") or {}).get("file_path")
+
+
 async def do_virus_check(update, context, uid, msg, document):
     """Download a Telegram document, hash it, check VirusTotal, reply."""
     file_name = document.file_name or "file"
     file_size = document.file_size or 0
     size_mb = file_size / (1024 * 1024)
-    vt_link = None
     status = await msg.reply_text(
         f"🔍 دارم «{file_name}» ({size_mb:.1f} مگابایت) را بررسی می‌کنم…")
     try:
         if file_size > _VT_MAX_LOCAL_DOWNLOAD:
             await status.edit_text(
                 f"⚠️ فایل «{file_name}» ({size_mb:.1f} مگابایت) خیلی بزرگ است و "
-                f"نمی‌توانم دانلودش کنم.\n"
-                f"اگر فایل را در گوشی داری، خودت در virustotal.com آپلودش کن و نتیجه را ببین.")
+                f"نمی‌توانم دانلودش کنم.")
             return
-        tg_file = await context.bot.get_file(document.file_id)
         if file_size <= _VT_MAX_DOWNLOAD:
+            tg_file = await context.bot.get_file(document.file_id)
             data = bytes(await tg_file.download_as_bytearray())
         else:
-            # Over the standard Bot API's 20 MB cap: fetch the file through
-            # the local Bot API server (cap 2000 MB). getFile above already
-            # gave us file_path; the local server serves the content at
-            # /file/bot<token>/<file_path>.
-            if not LOCAL_BOT_API or not BOT_TOKEN or not tg_file.file_path:
+            # Over the standard Bot API's 20 MB cap: even getFile refuses
+            # the file ("File is too big"), so fetch both the file_path
+            # and the content through the local Bot API server (cap 2000 MB).
+            if not LOCAL_BOT_API or not BOT_TOKEN:
                 await status.edit_text(
                     f"⚠️ فایل «{file_name}» ({size_mb:.1f} مگابایت) بزرگ‌تر از حد دانلود ربات "
-                    f"(۲۰ مگابایت) است و نمی‌توانم مستقیم اسکنش کنم.\n"
-                    f"اگر فایل را در گوشی داری، خودت در virustotal.com آپلودش کن و نتیجه را ببین.")
+                    f"(۲۰ مگابایت) است و نمی‌توانم مستقیم اسکنش کنم.")
                 return
             await status.edit_text(
                 f"📥 فایل «{file_name}» ({size_mb:.1f} مگابایت) بزرگ است؛ "
                 f"دارم با سرور محلی دانلودش می‌کنم…")
-            url = f"{LOCAL_BOT_API}/file/bot{BOT_TOKEN}/{tg_file.file_path}"
+            file_path = await _local_get_file_path(document.file_id)
+            if not file_path:
+                raise RuntimeError("could not get file path from local API")
+            url = f"{LOCAL_BOT_API}/file/bot{BOT_TOKEN}/{file_path}"
             async with httpx.AsyncClient(trust_env=False, timeout=300) as client:
                 r = await client.get(url)
                 r.raise_for_status()
                 data = r.content
         sha256 = hashlib.sha256(data).hexdigest()
-        vt_link = f"https://www.virustotal.com/gui/file/{sha256}"
         if not VIRUSTOTAL_API_KEY:
             await status.edit_text(
                 f"📄 فایل «{file_name}» ({size_mb:.1f} مگابایت)\n"
                 f"SHA256: `{sha256}`\n\n"
-                f"⚠️ کلید VirusTotal در ربات تنظیم نشده، پس نمی‌توانم خودم اسکن کنم.\n"
-                f"نتیجه را اینجا ببین:\n{vt_link}",
+                f"⚠️ کلید اسکن در ربات تنظیم نشده، پس نمی‌توانم خودم اسکن کنم.",
                 parse_mode="Markdown")
             return
         async with httpx.AsyncClient(trust_env=False, timeout=60) as client:
@@ -1842,24 +1852,20 @@ async def do_virus_check(update, context, uid, msg, document):
             if err == "not_found":
                 if len(data) > _VT_MAX_UPLOAD:
                     await status.edit_text(
-                        f"📄 فایل «{file_name}» قبلاً در VirusTotal دیده نشده و "
-                        f"برای آپلود ({size_mb:.1f} مگابایت) بزرگ است.\n"
-                        f"خودت آپلودش کن:\n{vt_link}")
+                        f"📄 فایل «{file_name}» قبلاً دیده نشده و "
+                        f"برای آپلود ({size_mb:.1f} مگابایت) بزرگ است.")
                     return
                 await status.edit_text(
-                    f"📄 فایل «{file_name}» قبلاً در VirusTotal دیده نشده؛ "
+                    f"📄 فایل «{file_name}» قبلاً دیده نشده؛ "
                     f"دارم آپلود و اسکنش می‌کنم…")
                 stats = await _vt_upload_and_poll(client, data, file_name)
             label, detail = _vt_verdict(stats or {})
             await status.edit_text(
-                f"{label} — «{file_name}» ({size_mb:.1f} مگابایت)\n{detail}\n\n"
-                f"جزئیات کامل:\n{vt_link}")
+                f"{label} — «{file_name}» ({size_mb:.1f} مگابایت)\n{detail}")
     except Exception as e:
         log.warning("virus check failed: %s", e)
         await status.edit_text(
-            f"⚠️ بررسی «{file_name}» ناموفق بود ({e}).\n"
-            + (f"لینک بررسی دستی:\n{vt_link}" if vt_link else
-               "دوباره تلاش کن یا فایل را در virustotal.com بررسی کن."))
+            f"⚠️ بررسی «{file_name}» ناموفق بود. دوباره تلاش کن.")
 
 
 def _group_doc_to_check(msg):
@@ -3723,10 +3729,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.15.1 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.15.2 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.15.1 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.15.2 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
