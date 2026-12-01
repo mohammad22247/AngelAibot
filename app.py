@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.15.3 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.15.4 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -1796,7 +1796,9 @@ async def _vt_upload_and_poll(client, data: bytes, file_name: str):
 
 async def _local_get_file_path(file_id: str):
     """getFile through the local Bot API (no 20 MB cap on the metadata).
-    Returns the file_path or None."""
+    The local server returns an ABSOLUTE disk path like
+    /var/lib/telegram-bot-api/<token>/documents/file_0 — the download URL
+    needs the part after the <token>/ directory, so return that."""
     url = f"{LOCAL_BOT_API}/bot{BOT_TOKEN}/getFile"
     async with httpx.AsyncClient(trust_env=False, timeout=60) as client:
         r = await client.post(url, json={"file_id": file_id})
@@ -1804,7 +1806,11 @@ async def _local_get_file_path(file_id: str):
         d = r.json()
     if not d.get("ok"):
         return None
-    return (d.get("result") or {}).get("file_path")
+    path = (d.get("result") or {}).get("file_path") or ""
+    marker = "/" + BOT_TOKEN + "/"
+    if marker in path:
+        path = path.split(marker, 1)[1]
+    return path or None
 
 
 async def do_virus_check(update, context, uid, msg, document):
@@ -1872,7 +1878,9 @@ async def do_virus_check(update, context, uid, msg, document):
             await status.edit_text(
                 f"{label} — «{file_name}» ({size_mb:.1f} مگابایت)\n{detail}")
     except Exception as e:
-        dbg(f"virus check failed file={file_name} size={file_size} err={e!r}")
+        # Never log the bot token: httpx errors embed the request URL.
+        safe = str(e).replace(BOT_TOKEN, "<token>") if BOT_TOKEN else str(e)
+        dbg(f"virus check failed file={file_name} size={file_size} err={safe!r}")
         await status.edit_text(
             f"⚠️ بررسی «{file_name}» ناموفق بود. دوباره تلاش کن.")
 
@@ -3738,10 +3746,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.15.3 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.15.4 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.15.3 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.15.4 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
