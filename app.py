@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.15.2 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.15.3 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -1765,6 +1765,10 @@ async def _vt_lookup(client, sha256: str):
     """Hash lookup. Returns (stats, None) or (None, 'not_found')."""
     r = await client.get(_VT_HASH_URL.format(sha256),
                          headers={"x-apikey": VIRUSTOTAL_API_KEY})
+    if r.status_code == 401:
+        raise RuntimeError("VirusTotal API key invalid (401)")
+    if r.status_code == 403:
+        raise RuntimeError("VirusTotal API key forbidden (403)")
     if r.status_code == 404:
         return None, "not_found"
     r.raise_for_status()
@@ -1808,6 +1812,9 @@ async def do_virus_check(update, context, uid, msg, document):
     file_name = document.file_name or "file"
     file_size = document.file_size or 0
     size_mb = file_size / (1024 * 1024)
+    dbg(f"virus check start file={file_name} size={file_size} "
+        f"vt_key={'yes' if VIRUSTOTAL_API_KEY else 'NO'} "
+        f"local_api={'yes' if LOCAL_BOT_API else 'NO'}")
     status = await msg.reply_text(
         f"🔍 دارم «{file_name}» ({size_mb:.1f} مگابایت) را بررسی می‌کنم…")
     try:
@@ -1834,11 +1841,13 @@ async def do_virus_check(update, context, uid, msg, document):
             file_path = await _local_get_file_path(document.file_id)
             if not file_path:
                 raise RuntimeError("could not get file path from local API")
+            dbg(f"virus check local file_path ok file={file_name}")
             url = f"{LOCAL_BOT_API}/file/bot{BOT_TOKEN}/{file_path}"
             async with httpx.AsyncClient(trust_env=False, timeout=300) as client:
                 r = await client.get(url)
                 r.raise_for_status()
                 data = r.content
+            dbg(f"virus check local download ok file={file_name} bytes={len(data)}")
         sha256 = hashlib.sha256(data).hexdigest()
         if not VIRUSTOTAL_API_KEY:
             await status.edit_text(
@@ -1863,7 +1872,7 @@ async def do_virus_check(update, context, uid, msg, document):
             await status.edit_text(
                 f"{label} — «{file_name}» ({size_mb:.1f} مگابایت)\n{detail}")
     except Exception as e:
-        log.warning("virus check failed: %s", e)
+        dbg(f"virus check failed file={file_name} size={file_size} err={e!r}")
         await status.edit_text(
             f"⚠️ بررسی «{file_name}» ناموفق بود. دوباره تلاش کن.")
 
@@ -3729,10 +3738,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.15.2 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.15.3 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.15.2 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.15.3 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
