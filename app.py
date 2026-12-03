@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.15.4 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.15.5 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -3073,11 +3073,30 @@ async def do_chat(update, context, uid, text):
                 await update.message.reply_text(t(uid, "tts_error"))
             return
         text, want_voice = "سلام", True
+    # When the user replies to a message and asks about it («انجل اینو بررسی
+    # کن منظورش چیه»), the AI never saw the replied-to message: relay_chat
+    # only gets the user's own words, so it guesses and hallucinates an
+    # unrelated topic (e.g. Tataloo/Sasy). Quote the replied-to message into
+    # the prompt so «اینو» / «منظورش» has something to refer to.
+    rt = getattr(update.message, "reply_to_message", None)
+    prompt = text
+    if rt is not None:
+        rt_text = (rt.text or rt.caption or "").strip()
+        if rt_text:
+            if len(rt_text) > 1500:
+                rt_text = rt_text[:1500] + "…"
+            rt_name = ""
+            if rt.from_user is not None:
+                rt_name = (rt.from_user.first_name or "").strip()
+                if rt.from_user.username:
+                    rt_name = (rt_name + " @" + rt.from_user.username).strip()
+            who = (" از " + rt_name) if rt_name else ""
+            prompt = f"پیام ریپلای‌شده{who}:\n«{rt_text}»\n\nسؤال/دستور کاربر درباره‌ی همین پیام: {text}"
     status = await update.message.reply_text(t(uid, "thinking"))
     try:
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
         bump_chat_count(uid)
-        reply = await relay_chat(uid, text)
+        reply = await relay_chat(uid, prompt)
         await status.delete()
         await reply_long(update.message, reply)
         if not is_private(update):
@@ -3746,10 +3765,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.15.4 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.15.5 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.15.4 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.15.5 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
