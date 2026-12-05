@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Angel AI bot v3.15.5 — a complete Grok-style AI bot for Telegram.
+Angel AI bot v3.16.0 — a complete Grok-style AI bot for Telegram.
 - Photo -> style (anime / cartoon / painting / cyberpunk / sketch / pop art)
   via the free Pollinations image API (Kontext keeps the real person).
 - Text-to-image via Cloudflare Workers AI (flux-1-schnell, free tier
@@ -25,6 +25,11 @@ Angel AI bot v3.15.5 — a complete Grok-style AI bot for Telegram.
   on top in PIL (Vazirmatn + glow); (3) a local PIL gradient.
 - Music finder: "آهنگ ..." searches YouTube (yt-dlp, android client),
   shows the top 3 matches to pick from, and sends the song as mp3.
+- Video download: "دانلود <YouTube/Instagram link>" (DMs and groups, incl.
+  reply-to-link "انجل این دانلود کن"), 5/day; downloads run through the
+  dlapi bridge on angel627 (YouTube is bot-blocked from Nodaroo's IP).
+- Owner-only admin promote: reply + "انجل ادمین کن" in a group, or
+  "ادمین کن @user / <id>" in DM; promoted admins have no limits.
 - AI chat via the user's Codex Relay key (OpenAI-compatible API).
 - Voice messages: transcribed with Deepgram Nova-3 (Persian `fa` supported)
   and answered as chat. Chat replies are SPOKEN back in Persian via
@@ -345,6 +350,17 @@ TEXTS = {
         "music_downloading": "{title}",
         "music_limit": "سقف موزیک امروز تمام شد ({limit} آهنگ در روز). فردا دوباره بیا 🎵",
         "music_error": "نتوانستم این آهنگ را دانلود کنم. یکی دیگر را امتحان کن.",
+        "dl_downloading": "⏳ در حال دانلود…",
+        "dl_limit": "سقف دانلود امروز تمام شد ({limit} دانلود در روز). فردا دوباره بیا 📥",
+        "dl_error": "نتوانستم این ویدیو را دانلود کنم. لینک را چک کن و دوباره بفرست.",
+        "dl_too_big": "این ویدیو بزرگ‌تر از حد مجاز ({limit} مگابایت) است.",
+        "dl_only_yt_ig": "فقط لینک یوتیوب و اینستاگرام را می‌توانم دانلود کنم.",
+        "dl_no_link": "لینکی پیدا نکردم — روی پیامِ لینک ریپلای بزن یا لینک را همین‌جا بفرست.",
+        "dl_no_token": "دانلود هنوز راه‌اندازی نشده است.",
+        "dl_admin_done": "✅ {name} ادمین شد — از حالا هیچ محدودیتی ندارد.",
+        "dl_admin_already": "{name} همین حالا هم ادمین است.",
+        "dl_admin_only_owner": "فقط صاحب ربات می‌تواند ادمین کند.",
+        "dl_admin_no_user": "کاربر را پیدا نکردم — روی پیامش ریپلای بزن یا یوزرنیم / آیدی عددی‌اش را بفرست.",
         "music_need_pick": "این انتخاب دیگر معتبر نیست؛ دوباره جست‌وجو کن.",
         "music_caption": "🎵 {title}",
         "kb_profile": "👤 پروفایل من",
@@ -449,6 +465,17 @@ TEXTS = {
         "music_downloading": "{title}",
         "music_limit": "Today's music limit is reached ({limit} songs a day). Come back tomorrow 🎵",
         "music_error": "I couldn't download this song. Try another one.",
+        "dl_downloading": "⏳ Downloading…",
+        "dl_limit": "Today's download limit is used up ({limit} per day). Come back tomorrow 📥",
+        "dl_error": "I couldn't download this video. Check the link and try again.",
+        "dl_too_big": "This video is bigger than the {limit} MB limit.",
+        "dl_only_yt_ig": "I can only download YouTube and Instagram links.",
+        "dl_no_link": "No link found — reply to the link message or send the link here.",
+        "dl_no_token": "Downloads are not set up yet.",
+        "dl_admin_done": "✅ {name} is now an admin — no more limits.",
+        "dl_admin_already": "{name} is already an admin.",
+        "dl_admin_only_owner": "Only the bot owner can make someone an admin.",
+        "dl_admin_no_user": "User not found — reply to their message or send their username / numeric ID.",
         "music_need_pick": "This choice expired; search again.",
         "music_caption": "🎵 {title}",
         "kb_profile": "👤 My profile",
@@ -506,6 +533,8 @@ def db():
         _db.execute("CREATE TABLE IF NOT EXISTS music_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS video_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
         _db.execute("CREATE TABLE IF NOT EXISTS gif_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
+        _db.execute("CREATE TABLE IF NOT EXISTS dl_daily (user_id INTEGER, date TEXT, count INTEGER, PRIMARY KEY (user_id, date))")
+        _db.execute("CREATE TABLE IF NOT EXISTS bot_admins (user_id INTEGER PRIMARY KEY, promoted_by INTEGER, promoted_at TEXT)")
         _db.execute("CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, content TEXT, ts INTEGER)")
         _db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         _db.execute("CREATE TABLE IF NOT EXISTS credits (user_id INTEGER PRIMARY KEY, balance INTEGER DEFAULT 0)")
@@ -562,8 +591,28 @@ def set_mode(uid, mode):
     db().commit()
 
 
-def is_admin(uid):
+def is_owner(uid):
+    """Env admins only — the only people who can promote other admins."""
     return uid in ADMIN_IDS
+
+
+def is_admin(uid):
+    if uid in ADMIN_IDS:
+        return True
+    row = db().execute("SELECT 1 FROM bot_admins WHERE user_id=?", (uid,)).fetchone()
+    return bool(row)
+
+
+def promote_admin(target_id, by_uid):
+    """Promote target to admin (DB). Returns True if newly promoted."""
+    if is_admin(target_id):
+        return False
+    db().execute(
+        "INSERT OR IGNORE INTO bot_admins (user_id, promoted_by, promoted_at) VALUES (?, ?, ?)",
+        (target_id, by_uid, date.today().isoformat()),
+    )
+    db().commit()
+    return True
 
 
 def photo_limit():
@@ -1599,6 +1648,24 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await do_music_search(update, context, uid, query)
         return
 
+    # owner-only: "ادمین کن @user" / "ادمین کن 123456" / forward + "ادمین کن"
+    if wants_promote(text):
+        await do_promote(update, context, uid)
+        return
+
+    # "دانلود <لینک>" — video download via the angel627 bridge
+    if wants_download(text):
+        url = extract_dl_url(text, update.message.reply_to_message)
+        if url is not None:
+            if not _dl_host_ok(url):
+                await update.message.reply_text(t(uid, "dl_only_yt_ig"))
+                return
+            await do_download(update, context, uid, url)
+            return
+        if update.message.reply_to_message is not None:
+            await update.message.reply_text(t(uid, "dl_no_link"))
+            return
+
     # reply to a voice/audio message + "تبدیل به متن کن": transcribe THAT audio
     replied_media = pick_audio_media(update.message.reply_to_message) if update.message.reply_to_message else None
     if replied_media and wants_transcribe(text):
@@ -1669,6 +1736,22 @@ async def on_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  "ON CONFLICT(chat_id) DO UPDATE SET messages = messages + 1, title=excluded.title",
                  (msg.chat_id, msg.chat.title or ""))
     db().commit()
+    # owner-only: reply to someone + "انجل ادمین کن" -> they become admin
+    if wants_promote(cleaned):
+        await do_promote(update, context, uid)
+        return
+    # "انجل این دانلود کن" (reply to a link) / "انجل دانلود <لینک>"
+    if wants_download(cleaned):
+        url = extract_dl_url(cleaned, msg.reply_to_message)
+        if url is not None:
+            if not _dl_host_ok(url):
+                await msg.reply_text(t(uid, "dl_only_yt_ig"))
+                return
+            await do_download(update, context, uid, url)
+            return
+        if msg.reply_to_message is not None:
+            await msg.reply_text(t(uid, "dl_no_link"))
+            return
     # a file is attached (or replied to) + "انجل این فایل بررسی کن ویروسی
     # نباشه": download it and check it with VirusTotal.
     doc = _group_doc_to_check(msg)
@@ -1977,6 +2060,186 @@ def try_spend_music(uid):
 def fmt_duration(sec):
     sec = int(sec or 0)
     return f"{sec // 60}:{sec % 60:02d}"
+
+
+# ---------------------------------------------------------------------------
+# Video download via the angel627 bridge (v3.16.0) + owner-only admin promote
+# ---------------------------------------------------------------------------
+# YouTube bot-checks the Nodaroo IP, so the bot cannot download videos
+# itself. The download engine is the dlapi service on angel627
+# (http://130.61.86.236:18081), where YouTube (yt-dlp-ejs + Deno +
+# cookies) and Instagram both work. The AI bot POSTs the link, streams
+# the file back, and sends it to the chat. DL_API_TOKEN comes from the
+# Nodaroo env (owner adds it by hand); without it downloads reply that
+# they are not set up yet.
+DL_API_URL = _os.environ.get("DL_API_URL", "http://130.61.86.236:18081").strip().rstrip("/")
+DL_API_TOKEN = _os.environ.get("DL_API_TOKEN", "").strip()
+DL_MAX_MB = 100
+DL_DAILY_LIMIT = int(_os.environ.get("DL_DAILY_LIMIT", "5"))
+DL_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtu.be",
+            "instagram.com", "www.instagram.com"}
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def dl_today_count(uid):
+    row = db().execute("SELECT count FROM dl_daily WHERE user_id=? AND date=?", (uid, date.today().isoformat())).fetchone()
+    return row[0] if row else 0
+
+
+def try_spend_dl(uid):
+    """Consume one video download. Returns 'admin'/'daily' or None."""
+    if is_admin(uid):
+        return "admin"
+    if dl_today_count(uid) < DL_DAILY_LIMIT:
+        d = date.today().isoformat()
+        db().execute(
+            "INSERT INTO dl_daily (user_id, date, count) VALUES (?, ?, 1) "
+            "ON CONFLICT(user_id, date) DO UPDATE SET count = count + 1",
+            (uid, d),
+        )
+        db().commit()
+        return "daily"
+    return None
+
+
+def _find_url(text):
+    m = _URL_RE.search(text or "")
+    if not m:
+        return None
+    return m.group(0).rstrip(".,)]}>\"'\u060c\u061b")
+
+
+def _dl_host_ok(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in DL_HOSTS
+
+
+def wants_download(text):
+    low = (text or "").lower()
+    return "\u062f\u0627\u0646\u0644\u0648\u062f" in low or "download" in low
+
+
+def wants_promote(text):
+    low = (text or "").lower()
+    return ("\u0627\u062f\u0645\u06cc\u0646 \u06a9\u0646" in low
+            or "\u0627\u062f\u0645\u06cc\u0646\u0634 \u06a9\u0646" in low
+            or "admin \u06a9\u0646" in low or "make admin" in low)
+
+
+def extract_dl_url(text, reply_msg=None):
+    """A URL from the message text, else from the replied-to message
+    (text or caption). Returns the URL or None."""
+    url = _find_url(text)
+    if url:
+        return url
+    if reply_msg is not None:
+        return _find_url(reply_msg.text or reply_msg.caption or "")
+    return None
+
+
+async def _send_video_local(msg, path, caption):
+    """Send a video through the local Bot API (bypasses the 50 MB cloud cap)."""
+    url = f"{LOCAL_BOT_API}/bot{BOT_TOKEN}/sendVideo"
+    with open(path, "rb") as f:
+        files = {"video": (_os.path.basename(path), f, "video/mp4")}
+        data = {"chat_id": str(msg.chat_id), "caption": (caption or "")[:1000],
+                "supports_streaming": "true"}
+        if msg.message_id:
+            data["reply_to_message_id"] = str(msg.message_id)
+        async with httpx.AsyncClient(trust_env=False, timeout=600) as client:
+            r = await client.post(url, data=data, files=files)
+            r.raise_for_status()
+
+
+async def do_download(update, context, uid, url):
+    msg = update.message
+    if not DL_API_TOKEN:
+        await msg.reply_text(t(uid, "dl_no_token"))
+        return
+    spent = try_spend_dl(uid)
+    if spent is None:
+        await msg.reply_text(t(uid, "dl_limit", limit=DL_DAILY_LIMIT))
+        return
+    status = await msg.reply_text(t(uid, "dl_downloading"))
+    tmpdir = tempfile.mkdtemp(prefix="dl_", dir=_music_tmpdir())
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=300) as client:
+            async with client.stream("POST", DL_API_URL + "/download",
+                                     headers={"X-DL-Token": DL_API_TOKEN},
+                                     json={"url": url}) as r:
+                if r.status_code != 200:
+                    await status.edit_text(t(uid, "dl_error"))
+                    return
+                title = urllib.parse.unquote(r.headers.get("X-DL-Title", "") or "")
+                path = _os.path.join(tmpdir, "video.mp4")
+                with open(path, "wb") as f:
+                    async for chunk in r.aiter_bytes(1024 * 256):
+                        f.write(chunk)
+        size = _os.path.getsize(path)
+        if size == 0 or size > DL_MAX_MB * 1024 * 1024:
+            await status.edit_text(t(uid, "dl_too_big", limit=DL_MAX_MB))
+            return
+        try:
+            if size > 50 * 1024 * 1024 and LOCAL_BOT_API:
+                await _send_video_local(msg, path, title[:900])
+            else:
+                with open(path, "rb") as f:
+                    await msg.reply_video(f, caption=title[:900], supports_streaming=True)
+        except Exception as e:
+            dbg(f"download send failed: {e}")
+            await status.edit_text(t(uid, "dl_error"))
+            return
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        dbg(f"download failed: {e}")
+        try:
+            await status.edit_text(t(uid, "dl_error"))
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def do_promote(update, context, uid):
+    """Owner-only: make someone an admin (no limits afterwards).
+    Target: the replied-to user, else @username / numeric ID in the text,
+    else (DM) the forwarded message's author."""
+    msg = update.message
+    if not is_owner(uid):
+        await msg.reply_text(t(uid, "dl_admin_only_owner"))
+        return
+    target = None
+    rt = msg.reply_to_message
+    if rt is not None and rt.from_user is not None and not rt.from_user.is_bot:
+        target = rt.from_user
+    if target is None and msg.forward_from is not None and not msg.forward_from.is_bot:
+        target = msg.forward_from
+    if target is None:
+        m = re.search(r"@([A-Za-z0-9_]{5,})", msg.text or "")
+        if m:
+            try:
+                target = await context.bot.get_chat("@" + m.group(1))
+            except Exception:
+                target = None
+    if target is None:
+        m = re.search(r"(?<![0-9])([0-9]{6,20})(?![0-9])", msg.text or "")
+        if m:
+            try:
+                target = await context.bot.get_chat(int(m.group(1)))
+            except Exception:
+                target = None
+    if target is None:
+        await msg.reply_text(t(uid, "dl_admin_no_user"))
+        return
+    name = getattr(target, "first_name", "") or getattr(target, "username", "") or str(target.id)
+    if is_admin(target.id):
+        await msg.reply_text(t(uid, "dl_admin_already", name=name))
+        return
+    promote_admin(target.id, uid)
+    await msg.reply_text(t(uid, "dl_admin_done", name=name))
 
 
 MUSIC_PREFIXES = ("موزیک‌یاب", "آهنگ", "موزیک", "اهنگ", "music")
@@ -3765,10 +4028,10 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
-    log.info("Angel AI bot v3.15.5 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
+    log.info("Angel AI bot v3.16.0 started; admins=%s channels=%s model=%s codex=%s deepgram=%s elevenlabs=%s gemini=%s",
              sorted(ADMIN_IDS), FORCE_CHANNELS, ai_model(), bool(CODEX_API_KEY),
              bool(DEEPGRAM_API_KEY), bool(ELEVENLABS_API_KEY), bool(GEMINI_API_KEY))
-    dbg(f"bot v3.15.5 started; gemini key present={bool(GEMINI_API_KEY)}")
+    dbg(f"bot v3.16.0 started; gemini key present={bool(GEMINI_API_KEY)}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
